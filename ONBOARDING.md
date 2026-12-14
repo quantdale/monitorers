@@ -6,12 +6,10 @@ This is the canonical bootstrap entry point for a new workstation or a fresh cod
 
 1. Clone the repository and enter its root.
 2. Confirm the intended repository/branch and fetch current `origin/main`.
-3. Read the repository control-plane documents before changing code: `AGENTS.md`, `CLAUDE.md`, `CONTEXT.md`, `progress.md`, `.agent/`, active OpenSpec state.
-4. Install/verify the machine prerequisites below.
-5. Enable the committed agent integrations and repository-local skills.
-6. Restore dependencies from lockfiles/pins; do not casually upgrade them during bootstrap.
-7. Run the baseline validation commands.
-8. Only then begin a development campaign. If a prerequisite cannot be satisfied, record it as an environment blocker rather than weakening a gate.
+3. Read `AGENTS.md` (authoritative guide) and `CONTEXT.md` before changing code.
+4. Install/verify the machine prerequisites below as needed for your task.
+5. Restore dependencies from lockfiles/pins; do not casually upgrade them during bootstrap.
+6. Run baseline verification before production integration or hardening. During isolated product exploration, get the app running (`npm run dev` or `npm run tauri dev`) and iterate rapidly without blocking on full CI/simulation suites.
 
 Credentials, API keys, signing material, account logins, licensed assets, and other secrets are machine/user responsibilities. Never commit them.
 
@@ -75,4 +73,4 @@ A fresh machine is **development-ready** when all applicable non-external gates 
 
 ## 7. Fresh-agent instruction
 
-> Read `ONBOARDING.md` first. Set up every applicable prerequisite, repository-local skill, MCP/plugin, dependency, browser/device/runtime tool, and validation gate described there. Then read the repository's durable agent state and only start implementation after preflight is green or a genuine environment blocker is recorded. Do not replace pinned tooling, skip gates, or invent work to compensate for a missing machine capability.
+> Read `AGENTS.md` first for the **Product First, Engineering Second** philosophy and invariants, then use `ONBOARDING.md` to bootstrap any missing machine prerequisites. For isolated exploration, get the app running and iterate on the experience; for production integration, run the full verification gates and record any genuine environment blockers honestly.

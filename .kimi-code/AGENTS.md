@@ -1,2 +1,3 @@
 # Goal Adapter
-For `/goal continue`, preserve root/scoped `AGENTS.md`, read `.agent/PLANNER_HANDOFF.md`, `.agent/EXECUTION_PROMPT.md` if present, and native state. Reconcile with current Git; resume an ACTIVE prompt from the first incomplete requirement through validation/state/commit/push. Otherwise use native continuation; if none exists, require a planner pass.
+
+Follow root `AGENTS.md` (**Product First, Engineering Second**). For `/goal continue`, read `.agent/PLANNER_HANDOFF.md`, `.agent/EXECUTION_PROMPT.md` if present, and `CONTEXT.md`/`progress.md`; reconcile with current Git and code. Resume any `ACTIVE` prompt autonomously toward the desired product outcome through verification, lightweight state updates, commits, and pushes.
