@@ -19,6 +19,7 @@ let collectorStatusAnswer: StatusAnswer = 'unset';
 let collectorStatusRequests: Array<{ resolve: (s: CollectorStatus) => void; reject: (e: Error) => void }> = [];
 let collectorStatusInvokeCount = 0;
 let monitoringPausedAnswer = false;
+let windowVisibleAnswer = true;
 const historyRequests: Array<{ resolve: (payload: HistoryPayload) => void; reject: (error: Error) => void }> = [];
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -64,6 +65,7 @@ vi.mock('@tauri-apps/api/core', () => ({
     if (command === 'get_monitoring_paused') {
       return Promise.resolve(monitoringPausedAnswer);
     }
+    if (command === 'get_window_visible') return Promise.resolve(windowVisibleAnswer);
     if (command === 'set_monitoring_paused') {
       monitoringPausedAnswer = Boolean(args?.paused);
       return Promise.resolve(monitoringPausedAnswer);
@@ -213,6 +215,7 @@ function freshIpcMock(): void {
   collectorStatusRequests = [];
   collectorStatusInvokeCount = 0;
   monitoringPausedAnswer = false;
+  windowVisibleAnswer = true;
 }
 
 describe('useMetrics (Tauri event wiring)', () => {
@@ -703,7 +706,7 @@ describe('useMetrics in-place connection recovery', () => {
     expect(hook.result().cpu).toEqual([42]);
     expect(hook.connectionPending()).toBe(true);
     await flush();
-    expect(vi.mocked(listen)).toHaveBeenCalledTimes(10);
+    expect(vi.mocked(listen)).toHaveBeenCalledTimes(12);
     expect(historyRequests).toHaveLength(1);
     expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('get_history', { windowSecs: 300 });
     expect(hook.historyLoadError()).toBe('history unavailable');
@@ -761,7 +764,7 @@ describe('useMetrics in-place connection recovery', () => {
     expect(hook.result().collectorError).toBeNull();
     expect(hook.lifecycle()?.state).toBe('healthy');
     hook.unmount();
-    expect(listeners.size).toBe(5); // removal is asynchronous
+    expect(listeners.size).toBe(6); // removal is asynchronous
     await flush();
     expect(listeners.size).toBe(0);
   });
@@ -1230,6 +1233,44 @@ describe('useMetrics M3 render diet, pause/resume & visibility suspension', () =
     expect(hook.result().cpu).toEqual([15, 22]);
     expect(hook.result().latestCpu).toBe(22);
     hook.unmount();
+  });
+
+  it('suspends tray rendering even when WebView2 reports visible, then catches up once on restore', async () => {
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const hook = renderUseMetrics(60);
+    await flush();
+    const historyReads = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'get_history').length;
+    const before = historyReads();
+    act(() => {
+      emit('metrics-update', baseSnapshot(true));
+      emit('window-visibility', false);
+      emit('metrics-update', { ...baseSnapshot(true), cpu: 99 });
+      emit('monitoring-paused', { paused: true });
+      emit('monitoring-paused', { paused: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(hook.result().cpu).toEqual([42]);
+    expect(document.documentElement.classList.contains('app-hidden')).toBe(true);
+    expect(historyReads()).toBe(before);
+    act(() => {
+      emit('window-visibility', true);
+      emit('window-restored', undefined);
+    });
+    await flush();
+    expect(historyReads()).toBe(before + 1);
+    expect(document.documentElement.classList.contains('app-hidden')).toBe(false);
+    act(() => emit('metrics-update', { ...baseSnapshot(true), cpu: 77 }));
+    expect(hook.result().cpu).toEqual([77]);
+    hook.unmount();
+  });
+
+  it('picks up a tray hide before listener registration and cleans up on unmount', async () => {
+    windowVisibleAnswer = false;
+    const hook = renderUseMetrics(60);
+    await flush();
+    expect(document.documentElement.classList.contains('app-hidden')).toBe(true);
+    hook.unmount();
+    expect(document.documentElement.classList.contains('app-hidden')).toBe(false);
   });
 
   it('suspends snapshot updates while hidden, rehydrates on visible/window-restored, and resets stale scalars when replay is empty', async () => {

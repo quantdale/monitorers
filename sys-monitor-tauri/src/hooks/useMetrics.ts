@@ -561,6 +561,7 @@ export function useMetrics(
   const requestGeneration = useRef(0);
   const liveSequence = useRef(0);
   const pausedRef = useRef(false);
+  const windowVisible = useRef(true);
   const pendingRehydrateReset = useRef(false);
   /**
    * Newest timestamp seen from the backend (the seed response, or a previous
@@ -604,7 +605,7 @@ export function useMetrics(
     if (wasPaused === nextPaused) return;
     pausedRef.current = nextPaused;
     setPausedState(nextPaused);
-    if (wasPaused && !nextPaused) {
+    if (wasPaused && !nextPaused && windowVisible.current) {
       if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
         triggerRehydrate();
       }
@@ -660,7 +661,7 @@ export function useMetrics(
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && !pausedRef.current) {
+      if (windowVisible.current && document.visibilityState === 'visible' && !pausedRef.current) {
         triggerRehydrate();
       }
     };
@@ -741,7 +742,7 @@ export function useMetrics(
 
   useEffect(() => {
     const handleSnapshot = (snap: MetricsSnapshot) => {
-      if (pausedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+      if (!windowVisible.current || pausedRef.current || document.visibilityState === 'hidden') {
         return;
       }
       try {
@@ -838,6 +839,27 @@ export function useMetrics(
           handlePausedChange(event.payload.paused);
         }
       });
+      // WebView2 can keep reporting "visible" and compositing CSS animations
+      // after the native window hides. Keep this independent of user pause.
+      const applyVisibility = (visible: boolean) => {
+        windowVisible.current = visible;
+        document.documentElement.classList.toggle('app-hidden', !visible);
+      };
+      let receivedVisibility = false;
+      const unlistenVisibilityPromise = listen<boolean>('window-visibility', ({ payload }) => {
+        if (bootstrapCancelled || typeof payload !== 'boolean') return;
+        receivedVisibility = true;
+        applyVisibility(payload);
+      });
+      // Recover a hide during startup without overwriting a newer transition.
+      void unlistenVisibilityPromise
+        .then(() => bootstrapCancelled ? null : invoke<boolean>('get_window_visible'))
+        .then((visible) => {
+          if (!bootstrapCancelled && !receivedVisibility && typeof visible === 'boolean') applyVisibility(visible);
+        })
+        .catch((error) => {
+          if (!bootstrapCancelled) console.warn('[useMetrics] get_window_visible failed:', error);
+        });
       const unlistenRestoredPromise = listen('window-restored', () => {
         if (!bootstrapCancelled && !pausedRef.current) {
           triggerRehydrate();
@@ -848,26 +870,22 @@ export function useMetrics(
         subscriptionError.current = `Live metrics subscription failed: ${error instanceof Error ? error.message : String(error)}`;
         syncLoadError();
       };
-      // Report failures immediately even if a sibling registration is slow.
-      for (const registration of [
+      const subscriptions = [
         unlistenMetricsPromise,
         unlistenErrorPromise,
         unlistenStatusPromise,
         unlistenPausedPromise,
+        unlistenVisibilityPromise,
         unlistenRestoredPromise,
-      ]) {
+      ];
+      // Report failures immediately even if a sibling registration is slow.
+      for (const registration of subscriptions) {
         void registration.catch(failSubscription);
       }
       // Wait for every attempt, including late successful registrations after
       // another rejects. Each successful listener still needs proper cleanup.
       const registration = metricsRequest(
-        Promise.allSettled([
-          unlistenMetricsPromise,
-          unlistenErrorPromise,
-          unlistenStatusPromise,
-          unlistenPausedPromise,
-          unlistenRestoredPromise,
-        ]),
+        Promise.allSettled(subscriptions),
         'Live metrics subscription',
       );
       void registration.promise
@@ -927,11 +945,10 @@ export function useMetrics(
       return () => {
         bootstrapCancelled = true;
         registration.cancel();
-        unlistenMetricsPromise.then((unlisten) => unlisten()).catch(() => undefined);
-        unlistenErrorPromise.then((unlisten) => unlisten()).catch(() => undefined);
-        unlistenStatusPromise.then((unlisten) => unlisten()).catch(() => undefined);
-        unlistenPausedPromise.then((unlisten) => unlisten()).catch(() => undefined);
-        unlistenRestoredPromise.then((unlisten) => unlisten()).catch(() => undefined);
+        applyVisibility(true);
+        for (const subscription of subscriptions) {
+          subscription.then((unlisten) => unlisten()).catch(() => undefined);
+        }
       };
     }
 

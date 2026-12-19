@@ -149,10 +149,6 @@ impl WindowVisible {
         self.0.load(Ordering::Acquire)
     }
 
-    fn store(&self, value: bool) {
-        self.0.store(value, Ordering::Release);
-    }
-
     fn swap(&self, value: bool) -> bool {
         self.0.swap(value, Ordering::AcqRel)
     }
@@ -383,31 +379,38 @@ fn apply_monitoring_paused<R: tauri::Runtime>(
 }
 
 fn sync_window_visibility<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, visible: bool) {
-    if let Some(vis) = app_handle.try_state::<WindowVisible>() {
-        let prev = vis.swap(visible);
-        if !prev && visible {
-            if let Some(force) = app_handle.try_state::<ForceNextEmit>() {
-                force.set();
-            }
-        }
-        if prev != visible {
-            if let Some(wake) = app_handle.try_state::<CollectorWake>() {
-                wake.notify();
-            }
-        }
-        if !prev && visible {
-            let _ = app_handle.emit("window-restored", ());
-        }
+    let Some(vis) = app_handle.try_state::<WindowVisible>() else {
+        return;
+    };
+    if vis.swap(visible) == visible {
+        return;
     }
+    // Hiding the native window need not change WebView2 document visibility.
+    let _ = app_handle.emit("window-visibility", visible);
+    if visible {
+        if let Some(force) = app_handle.try_state::<ForceNextEmit>() {
+            force.set();
+        }
+        let _ = app_handle.emit("window-restored", ());
+    }
+    if let Some(wake) = app_handle.try_state::<CollectorWake>() {
+        wake.notify();
+    }
+}
+
+#[tauri::command]
+fn get_window_visible(visible: tauri::State<'_, WindowVisible>) -> bool {
+    visible.load()
 }
 
 fn restore_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     if let Some(window) = app_handle.get_webview_window("main") {
         let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
+        if window.show().is_ok() {
+            sync_window_visibility(app_handle, true);
+            let _ = window.set_focus();
+        }
     }
-    sync_window_visibility(app_handle, true);
 }
 
 #[tauri::command]
@@ -873,12 +876,8 @@ fn main() {
                         .is_some_and(|m| m.load());
                     if !quitting && minimize {
                         api.prevent_close();
-                        let _ = window.hide();
-                        if let Some(vis) = app.try_state::<WindowVisible>() {
-                            vis.store(false);
-                        }
-                        if let Some(wake) = app.try_state::<CollectorWake>() {
-                            wake.notify();
+                        if window.hide().is_ok() {
+                            sync_window_visibility(app, false);
                         }
                     }
                 }
@@ -961,12 +960,8 @@ fn main() {
                                 && !window.is_minimized().unwrap_or(false);
                             let is_focused = window.is_focused().unwrap_or(false);
                             if is_visible && is_focused {
-                                let _ = window.hide();
-                                if let Some(vis) = app.try_state::<WindowVisible>() {
-                                    vis.store(false);
-                                }
-                                if let Some(wake) = app.try_state::<CollectorWake>() {
-                                    wake.notify();
+                                if window.hide().is_ok() {
+                                    sync_window_visibility(app, false);
                                 }
                             } else {
                                 restore_main_window(app);
@@ -1068,6 +1063,7 @@ fn main() {
             retry_collection,
             set_monitoring_paused,
             get_monitoring_paused,
+            get_window_visible,
             set_minimize_to_tray,
             set_live_cadence,
             get_live_cadence
@@ -1568,6 +1564,11 @@ mod tests {
     fn window_visibility_transition_emits_window_restored_only_on_false_to_true() {
         let app = tauri::test::mock_app();
         let _flags = register_lifecycle_flags(&app);
+        let visibility = Arc::new(StdMutex::new(Vec::new()));
+        let visibility_cb = Arc::clone(&visibility);
+        app.listen("window-visibility", move |ev| {
+            visibility_cb.lock().unwrap().push(ev.payload().to_owned());
+        });
         let restore_count = Arc::new(AtomicUsize::new(0));
         let restore_cb = Arc::clone(&restore_count);
         app.listen("window-restored", move |_| {
@@ -1578,9 +1579,11 @@ mod tests {
         sync_window_visibility(app.handle(), true);
         assert_eq!(restore_count.load(Ordering::SeqCst), 0);
 
-        // true -> false: no event
+        // Hide and a subsequent focus event must produce only one notification.
+        sync_window_visibility(app.handle(), false);
         sync_window_visibility(app.handle(), false);
         assert!(!app.state::<WindowVisible>().load());
+        assert!(!get_monitoring_paused(app.state::<UserPaused>()));
         assert_eq!(restore_count.load(Ordering::SeqCst), 0);
 
         // false -> true: emits once
@@ -1591,6 +1594,7 @@ mod tests {
         // true -> true again: no duplicate emit
         sync_window_visibility(app.handle(), true);
         assert_eq!(restore_count.load(Ordering::SeqCst), 1);
+        assert_eq!(*visibility.lock().unwrap(), ["false", "true"]);
     }
 
     #[test]

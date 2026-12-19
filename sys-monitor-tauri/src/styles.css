@@ -82,6 +82,12 @@ input[type='checkbox'] { accent-color: #C8F751; cursor: pointer; }
 @keyframes playful-spin { to { transform: rotate(360deg); } }
 .playful-spin { animation: playful-spin 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
 
+/* Hiding the host HWND does not stop WebView2's compositor. */
+html.app-hidden *, html.app-hidden *::before, html.app-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation: none !important;
