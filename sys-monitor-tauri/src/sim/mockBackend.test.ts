@@ -3,7 +3,6 @@ import {
   MockBackend,
   defaultScenario,
   LocalStorageSettingsBackend,
-  isSimRunActive,
   detectSimRunId,
   simSessionKey,
   simSettingsKey,
@@ -78,6 +77,105 @@ describe('MockBackend default parity', () => {
     expect(payload.cpu).toHaveLength(300);
     expect(payload.disks.map((d) => d.key)).toEqual(['C:', 'D:']);
     expect(payload.gpus.map((g) => g.name)).toEqual(['UHD Graphics', 'RTX 4050']);
+    expect(payload.degraded_sensors).toEqual([]);
+    expect(payload.unavailable_sensors).toEqual([]);
+    expect(payload.self_cpu_pct).toBe(0.4);
+    expect(payload.self_ram_mb).toBe(48);
+    expect(payload.self_webview_cpu_pct).toBeNull();
+    expect(payload.self_webview_ram_mb).toBeNull();
+  });
+
+  it('pauses and resumes snapshot emission without growing history while paused', async () => {
+    vi.useFakeTimers();
+    const backend = makeBackend();
+    const snaps: MetricsSnapshot[] = [];
+    const pausedEvents: boolean[] = [];
+    backend.onSnapshot((s) => snaps.push(s));
+    backend.onPausedChange((p) => pausedEvents.push(p));
+    backend.start();
+
+    vi.advanceTimersByTime(4 * 250);
+    expect(snaps).toHaveLength(4);
+
+    expect(backend.setPaused(true)).toBe(true);
+    expect(backend.isPaused).toBe(true);
+    vi.advanceTimersByTime(8 * 250);
+    expect(snaps).toHaveLength(4);
+
+    expect(backend.setPaused(false)).toBe(false);
+    expect(backend.isPaused).toBe(false);
+    vi.advanceTimersByTime(4 * 250);
+    expect(snaps).toHaveLength(8);
+    expect(pausedEvents).toEqual([true, false]);
+    backend.stop();
+  });
+
+  it('supports degraded-sensors, unavailable-sensors, null overrides, and minimizeToTray state', async () => {
+    const backend = makeBackend({
+      version: 1,
+      cpu_temp_c: null,
+      self_webview_cpu_pct: 0.25,
+      self_webview_ram_mb: 36,
+      disks: [{ key: 'C:', active: null, read_mb_s: null, write_mb_s: null, avg_response_ms: null }],
+      gpus: [{ key: 'gpu-0', name: 'RTX 4050', vendor: 'nvidia', util: null, temp_c: null }],
+    });
+    expect(backend.isMinimizeToTray).toBe(true);
+    backend.setMinimizeToTray(false);
+    expect(backend.isMinimizeToTray).toBe(false);
+
+    backend.injectFault({ kind: 'degraded-sensors', sensors: ['nvml', 'gpu_pdh', 'nvml'] });
+    backend.injectFault({ kind: 'unavailable-sensors', sensors: ['nvidia_standby', 'cpu_temp', 'cpu_temp'] });
+    const history = await backend.getHistory();
+    expect(history.degraded_sensors).toEqual(['gpu_pdh', 'nvml']);
+    expect(history.unavailable_sensors).toEqual(['cpu_temp', 'nvidia_standby']);
+    expect(history.cpu_temp_c).toBeNull();
+    expect(history.self_webview_cpu_pct).toBe(0.25);
+    expect(history.self_webview_ram_mb).toBe(36);
+    expect(history.disks[0].values.every((v) => v === null)).toBe(true);
+    expect(history.disks[0].read_mb_s).toBeNull();
+    expect(history.gpus[0].values.every((v) => v === null)).toBe(true);
+    expect(history.gpus[0].temp_c).toBeNull();
+  });
+
+  it('slows live emissions for setLiveCadence while preserving 1 Hz history commits', async () => {
+    vi.useFakeTimers();
+    const backend = makeBackend();
+    await backend.getHistory(3600);
+    const before = (await backend.getHistory(3600)).timestamps.length;
+
+    expect(backend.setLiveCadence(2000)).toBe(2000);
+    expect(backend.getLiveCadence()).toBe(2000);
+    expect(backend.setLiveCadence(999)).toBe(250);
+    expect(backend.setLiveCadence(5000)).toBe(5000);
+
+    const emitted: MetricsSnapshot[] = [];
+    backend.onSnapshot((s) => emitted.push(s));
+    backend.start();
+    // 10 simulated seconds = 40 ticks: 10 1 Hz commits in ring, 2 emissions at 5000ms cadence
+    vi.advanceTimersByTime(40 * 250);
+    vi.useRealTimers();
+    backend.stop();
+
+    expect(emitted).toHaveLength(2);
+    expect(emitted.every((s) => s.on_tick)).toBe(true);
+    const after = (await backend.getHistory(3600)).timestamps.length;
+    expect(after - before).toBe(10);
+  });
+
+  it('transitions to healthy and emits immediately on tick 4 when initialized at 5000ms cadence', () => {
+    vi.useFakeTimers();
+    const backend = makeBackend();
+    backend.setLiveCadence(5000);
+    const emitted: MetricsSnapshot[] = [];
+    backend.onSnapshot((s) => emitted.push(s));
+    backend.start();
+
+    expect(backend.getStatus().state).toBe('starting');
+    vi.advanceTimersByTime(4 * 250);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].on_tick).toBe(true);
+    expect(backend.getStatus().state).toBe('healthy');
+    backend.stop();
   });
 
   it('a narrow window returns only that elapsed span of the SAME ring', async () => {
@@ -314,12 +412,10 @@ describe('run detection and keys', () => {
       { ...window.location, search: '?__sim_run=abc123' }
     );
     expect(detectSimRunId()).toBe('abc123');
-    expect(isSimRunActive()).toBe(true);
   });
 
   it('is not active when no run param is present', () => {
     expect(detectSimRunId()).toBeNull();
-    expect(isSimRunActive()).toBe(false);
   });
 
   it('builds per-run storage keys', () => {

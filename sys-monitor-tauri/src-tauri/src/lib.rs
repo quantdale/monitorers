@@ -22,11 +22,13 @@ pub use collector::supervisor::{
     SUPERVISOR_POLL_INTERVAL,
 };
 pub use collector::{
-    build_history_payload, build_snapshot, clamp_window_secs, collect_pdh, is_full_poll_tick,
-    physical_disk_list, prime_rate_baselines, query_disk_models_wmi, run_collector_loop,
-    slice_aligned_history, slice_history, slice_timestamps, timestamp_window_range, DiskHistory,
-    DiskSnapshot, GpuHistory, GpuSnapshot, HistoryPayload, LoopLimit, LoopOutcome, MetricsSnapshot,
-    TickTiming, WmiBootstrap, SCHEMA_VERSION, TICK_INTERVAL,
+    build_history_payload, build_snapshot, clamp_window_secs, collect_pdh, compute_sensor_health,
+    is_full_poll_tick, physical_disk_list, prime_rate_baselines, query_disk_info_ioctl,
+    query_disk_models_wmi, query_drive_letter_ioctl, run_collector_loop,
+    run_collector_loop_with_options, slice_aligned_history, slice_history, slice_timestamps,
+    timestamp_window_range, DiskHistory, DiskSnapshot, GpuHistory, GpuSnapshot, HistoryPayload,
+    LoopLimit, LoopOptions, LoopOutcome, MetricsSnapshot, TickTiming, WmiBootstrap, SCHEMA_VERSION,
+    TICK_INTERVAL,
 };
 pub use sensor::{CpuSensorProvider, GpuSensorProvider, SensorRegistry};
 pub use state::{CollectorState, HistoryStore, SafeAppState, SafeHistoryStore};

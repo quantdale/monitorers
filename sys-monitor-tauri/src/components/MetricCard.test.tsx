@@ -106,7 +106,7 @@ describe('MetricCard chart label', () => {
       );
     });
 
-    expect(readLabel()).toBe('Network, now down 500 KB/s and up 250 KB/s over the selected window');
+    expect(readLabel()).toBe('Network, now down 500 KiB/s and up 250 KiB/s over the selected window');
   });
 
   it('keeps throughput units when the upload channel has no samples', async () => {
@@ -114,11 +114,11 @@ describe('MetricCard chart label', () => {
     document.body.appendChild(container);
     await act(async () => {
       root = createRoot(container!);
-      root.render(<MetricCard id="network" title="Network" value="500 KB/s" history={[100, 500]}
+      root.render(<MetricCard id="network" title="Network" value="500 KiB/s" history={[100, 500]}
         secondaryHistory={[]} secondaryColor="#F59E0B" timestamps={[1000, 2000]}
         color="#38BDF8" viewMode="default" />);
     });
-    expect(readLabel()).toBe('Network, now down 500 KB/s and up — over the selected window');
+    expect(readLabel()).toBe('Network, now down 500 KiB/s and up — over the selected window');
   });
 
   it('does not fabricate a zero range for a null-only device window', async () => {

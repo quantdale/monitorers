@@ -12,8 +12,8 @@
 
 use std::time::Instant;
 
-use sys_monitor_tauri::collector::physical_disk_list;
-use sys_monitor_tauri::hardware::{detect_with_cpu, DiskInfo, DiskKind};
+use sys_monitor_tauri::collector::{collect_pdh, physical_disk_list, query_disk_info_ioctl};
+use sys_monitor_tauri::hardware::{detect_with_cpu, disk_kind_of, DiskInfo};
 use sys_monitor_tauri::state::CollectorState;
 
 fn median(samples: &mut [u128]) -> u128 {
@@ -72,7 +72,10 @@ fn main() {
         state_costs.push(started.elapsed().as_millis());
 
         let started = Instant::now();
+        let _ = collect_pdh(&collector_state);
         let physical = physical_disk_list(&collector_state.sysinfo_disks, &collector_state.pdh);
+        let ioctl_info =
+            query_disk_info_ioctl(&collector_state.sysinfo_disks, &collector_state.pdh);
         let disk_infos: Option<Vec<DiskInfo>> = if physical.is_empty() {
             None
         } else {
@@ -80,15 +83,17 @@ fn main() {
                 physical
                     .iter()
                     .map(|(disk_key, kind, sysinfo_name, _drive_index)| {
-                        let k = match kind {
-                            sysinfo::DiskKind::SSD => DiskKind::Ssd,
-                            sysinfo::DiskKind::HDD => DiskKind::Hdd,
-                            _ => DiskKind::Unknown,
-                        };
+                        let ioctl = ioctl_info.get(disk_key);
                         DiskInfo {
                             key: disk_key.clone(),
-                            name: sysinfo_name.clone(),
-                            kind: k,
+                            name: ioctl
+                                .and_then(|(m, _)| m.as_deref())
+                                .filter(|m| !m.trim().is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| sysinfo_name.clone()),
+                            kind: ioctl
+                                .and_then(|(_, k)| k.clone())
+                                .unwrap_or_else(|| disk_kind_of(kind)),
                         }
                     })
                     .collect(),
@@ -98,6 +103,10 @@ fn main() {
             Some(&collector_state.pdh),
             disk_infos,
             &collector_state.cpu_identity,
+            Some((
+                &mut collector_state.gpu_adapters,
+                &mut collector_state.gpu_adapters_last_refresh,
+            )),
         );
         profile_costs.push(started.elapsed().as_millis());
     }

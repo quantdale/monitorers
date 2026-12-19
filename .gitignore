@@ -13,9 +13,11 @@ sys-monitor-tauri/test-results/
 sys-monitor-tauri/playwright-report/
 sys-monitor-tauri/e2e/test-results/
 sys-monitor-tauri/e2e/playwright-report/
-
-# Simulation platform (e2e/sim) artifacts
 sys-monitor-tauri/e2e-results/
+
+# Test coverage
+coverage/
+*.lcov
 
 # Generated release evidence (CI uploads it; never source-controlled)
 sys-monitor-tauri/release-manifest.json
@@ -26,7 +28,7 @@ debug-*.log
 # Cursor editor
 .cursor/
 
-# OpenCode runtime/session state (durable commands and skills under .opencode/
-# remain tracked; this directory is generated per agent session).
-.opencode/opencode-loop/
-# Repository maintenance: comment-only change.
+# OS metadata
+Thumbs.db
+Desktop.ini
+.DS_Store

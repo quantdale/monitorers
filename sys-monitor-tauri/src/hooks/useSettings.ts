@@ -2,32 +2,19 @@ import { createContext, createElement, useCallback, useContext, useEffect, useRe
 import { Store } from '@tauri-apps/plugin-store';
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri, type ViewMode } from '../utils';
-import { isSimRunActive, getSimHandle } from '../sim/mockBackend';
 
 const STORE_PATH = 'settings.json';
 
-/**
- * Simulation-only override for the packaged-app store dir (set by the
- * real-app driver via SYSMON_SIM_APP_DATA). Returns null normally; when set,
- * the store is loaded from an absolute path so a sim run never touches the
- * developer's real settings.json.
- */
-export async function resolveStorePath(): Promise<string> {
-  if (isTauri()) {
-    // A command failure is significant: in the packaged simulation lane it
-    // means isolation could not be established. Never fall back to the real
-    // developer store after an override lookup error.
-    const overrideDir = await invoke<string | null>('sim_store_override');
-    if (overrideDir) {
-      const isAbsoluteWindows = /^[A-Za-z]:[\\/]/.test(overrideDir) || overrideDir.startsWith('\\\\');
-      const isAbsolutePosix = overrideDir.startsWith('/');
-      if (!isAbsoluteWindows && !isAbsolutePosix) {
-        throw new Error('simulation settings override must be an absolute directory');
-      }
-      const sep = overrideDir.includes('\\') ? '\\' : '/';
-      return `${overrideDir.replace(/[\\/]+$/, '')}${sep}${STORE_PATH}`;
-    }
+function isSimRunUrl(): boolean {
+  try {
+    return typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('__sim_run');
+  } catch {
+    return false;
   }
+}
+
+/** Resolves the persisted settings store path (`settings.json` in Tauri mode). */
+export function resolveStorePath(): string {
   return STORE_PATH;
 }
 
@@ -37,7 +24,13 @@ export const SETTINGS_VERSION = 2;
 /** Legal history-window sizes in seconds — the single source of truth for
  *  which `windowSecs` values are accepted. App.tsx builds the TimeRangeSelector
  *  options (labels) from this so validation and the UI can't drift apart. */
-export const WINDOW_SECS_OPTIONS = [30, 60, 300, 600, 1800, 3600] as const;
+export const WINDOW_SECS_OPTIONS = [30, 60, 300, 600, 900, 1800, 3600] as const;
+
+export const LIVE_CADENCE_OPTIONS = [250, 1000, 2000, 5000] as const;
+
+export type LiveCadenceMs = (typeof LIVE_CADENCE_OPTIONS)[number];
+
+const SETTINGS_SAVE_DEBOUNCE_MS = 400;
 
 export interface Settings {
   cardOrder: string[] | null;
@@ -45,6 +38,8 @@ export interface Settings {
   sidebarCardOrder: string[] | null;
   viewMode: ViewMode;
   windowSecs: number;
+  liveCadenceMs: LiveCadenceMs;
+  minimizeToTray: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -53,6 +48,8 @@ const DEFAULTS: Settings = {
   sidebarCardOrder: null,
   viewMode: 'default',
   windowSecs: 60,
+  liveCadenceMs: 250,
+  minimizeToTray: true,
 };
 
 const VIEW_MODES: ViewMode[] = ['default', 'tile', 'list'];
@@ -84,6 +81,8 @@ export function migratePersistedSettings(raw: Record<string, unknown>): Settings
     sidebarCardOrder: validateField('sidebarCardOrder', raw.sidebarCardOrder),
     viewMode: validateField('viewMode', raw.viewMode),
     windowSecs: validateField('windowSecs', raw.windowSecs),
+    liveCadenceMs: validateField('liveCadenceMs', raw.liveCadenceMs),
+    minimizeToTray: validateField('minimizeToTray', raw.minimizeToTray),
   };
 }
 
@@ -122,6 +121,17 @@ function validateField<K extends keyof Settings>(key: K, value: unknown): Settin
         return value as Settings[K];
       }
       break;
+    case 'liveCadenceMs':
+      if (
+        typeof value === 'number' &&
+        (LIVE_CADENCE_OPTIONS as readonly number[]).includes(value)
+      ) {
+        return value as Settings[K];
+      }
+      break;
+    case 'minimizeToTray':
+      if (typeof value === 'boolean') return value as Settings[K];
+      break;
   }
   console.warn(`[useSettings] invalid persisted value for "${key}", falling back to default`);
   return DEFAULTS[key];
@@ -135,19 +145,14 @@ export interface SettingsContextValue {
   error: string | null;
   /** Set when a save() call fails to persist; the app shows a non-fatal banner. */
   saveError: string | null;
-  /** Persist a partial settings patch (no-op in the browser). */
+  /** Dismiss the non-fatal save error banner. */
+  dismissSaveError: () => void;
+  /** Persist a partial settings patch (no-op in the browser unless __sim_run is active). */
   save: (patch: Partial<Settings>) => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
 
-/**
- * The single source of settings state. Holds the loaded settings, the one
- * plugin-store instance, and the one save() path. Mounted once by
- * `SettingsProvider` (see main.tsx) so every `useSettings()` consumer shares
- * one store — a dashboard reorder and a sidebar reorder can't clobber each
- * other's writes from separate stale caches.
- */
 /**
  * The provider-less settings engine: a full standalone settings state with its
  * own load effect and save queue. This is `SettingsProvider`'s implementation
@@ -161,49 +166,126 @@ export function useSettingsState(): SettingsContextValue {
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const saveQueue = useRef(Promise.resolve());
+  const storeRef = useRef<Store | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const cancelledRef = useRef(false);
+
+  const flushDiskSave = useCallback((): Promise<void> => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const activeStore = storeRef.current;
+    if (!activeStore) return Promise.resolve();
+    const queuedFlush = saveQueue.current
+      .catch(() => undefined)
+      .then(async () => {
+        try {
+          await activeStore.save();
+          if (!cancelledRef.current) setSaveError(null);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn('[useSettings] failed to flush settings:', msg);
+          if (!cancelledRef.current) setSaveError(msg);
+        }
+      });
+    saveQueue.current = queuedFlush.then(() => undefined, () => undefined);
+    return queuedFlush;
+  }, []);
+
+  const scheduleDiskSave = useCallback(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void flushDiskSave();
+    }, SETTINGS_SAVE_DEBOUNCE_MS);
+  }, [flushDiskSave]);
+
+  useEffect(() => {
+    cancelledRef.current = false;
+    const onPageHide = () => {
+      if (saveTimerRef.current !== null) {
+        void flushDiskSave();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && saveTimerRef.current !== null) {
+        void flushDiskSave();
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', onPageHide);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    return () => {
+      cancelledRef.current = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', onPageHide);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (saveTimerRef.current !== null) {
+        void flushDiskSave();
+      }
+    };
+  }, [flushDiskSave]);
 
   useEffect(() => {
     let cancelled = false;
     const dispose = () => { cancelled = true; };
     if (!isTauri()) {
-      if (isSimRunActive()) {
+      if (isSimRunUrl()) {
         // Mock-mode persistence journeys run against the bridge's per-run
-        // localStorage shim so settings round-trip across reloads. Per-field
-        // validation applies identically to shim entries, so a corrupt
-        // settings scenario (simulated) falls back per-field, exactly like a
-        // real corrupt store file.
-        const sim = getSimHandle();
-        if (sim) {
-          void sim.settings.load().then((entries) => {
+        // localStorage shim so settings round-trip across reloads. Call
+        // getSimBackend() before getSimHandle() so window.__SIM__ is ready
+        // regardless of hook mount order.
+        void import('../sim/mockBackend')
+          .then(({ getSimBackend, getSimHandle }) => {
             if (cancelled) return;
-            setSettings(migratePersistedSettings(entries));
-            setLoaded(true);
-          }).catch((err) => {
+            getSimBackend();
+            const sim = getSimHandle();
+            if (!sim) {
+              setLoaded(true);
+              return;
+            }
+            return sim.settings.load().then((entries) => {
+              if (cancelled) return;
+              const migrated = migratePersistedSettings(entries);
+              sim.backend.setLiveCadence(migrated.liveCadenceMs);
+              setSettings(migrated);
+              setLoaded(true);
+            });
+          })
+          .catch((err) => {
             if (cancelled) return;
             setError(err instanceof Error ? err.message : String(err));
           });
-          return dispose;
-        }
+        return dispose;
       }
       setLoaded(true);
       return;
     }
     (async () => {
       try {
-        const storePath = await resolveStorePath();
-        if (cancelled) return;
-        const s = await Store.load(storePath);
+        const s = await Store.load(resolveStorePath());
         if (cancelled) return;
         // Read the schema marker first. Do not set the store reference until
         // migration succeeds, so a future-version file cannot be overwritten
         // by a later save from this process.
         const settingsVersion = await s.get<unknown>('settingsVersion');
-        const [cardOrder, hiddenCardIds, sidebarCardOrder, viewMode, windowSecs] = await Promise.all([
+        const [cardOrder, hiddenCardIds, sidebarCardOrder, viewMode, windowSecs, liveCadenceMs, minimizeToTray] = await Promise.all([
           s.get<string[]>('cardOrder'),
           s.get<string[]>('hiddenCardIds'),
           s.get<string[]>('sidebarCardOrder'),
           s.get<ViewMode>('viewMode'),
           s.get<number>('windowSecs'),
+          s.get<number>('liveCadenceMs'),
+          s.get<boolean>('minimizeToTray'),
         ]);
         const migrated = migratePersistedSettings({
           settingsVersion,
@@ -212,8 +294,11 @@ export function useSettingsState(): SettingsContextValue {
           sidebarCardOrder,
           viewMode,
           windowSecs,
+          liveCadenceMs,
+          minimizeToTray,
         });
         if (cancelled) return;
+        storeRef.current = s;
         setStore(s);
         setSettings(migrated);
         setLoaded(true);
@@ -225,25 +310,55 @@ export function useSettingsState(): SettingsContextValue {
     return dispose;
   }, []);
 
+  useEffect(() => {
+    if (!isTauri() || !loaded) return;
+    void invoke('set_minimize_to_tray', { enabled: settings.minimizeToTray }).catch(() => undefined);
+  }, [loaded, settings.minimizeToTray]);
+
+  useEffect(() => {
+    if (!loaded) return;
+    if (isTauri()) {
+      void invoke('set_live_cadence', { cadenceMs: settings.liveCadenceMs }).catch(() => undefined);
+    } else if (typeof window !== 'undefined' && window.__SIM__) {
+      window.__SIM__.backend.setLiveCadence(settings.liveCadenceMs);
+    }
+  }, [loaded, settings.liveCadenceMs]);
+
+  const dismissSaveError = useCallback(() => setSaveError(null), []);
+
   const save = useCallback(async (patch: Partial<Settings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
-    const sim = !store && isSimRunActive() ? getSimHandle() : null;
-    if (!store && !sim) return;
+    if (!isTauri() && typeof patch.liveCadenceMs === 'number' && typeof window !== 'undefined' && window.__SIM__) {
+      window.__SIM__.backend.setLiveCadence(patch.liveCadenceMs);
+    }
+    const simActive = !store && !isTauri() && isSimRunUrl();
+    if (!store && !simActive) return;
 
     const persist = async () => {
       try {
         if (store) {
           for (const [key, value] of Object.entries(patch)) await store.set(key, value);
           await store.set('settingsVersion', SETTINGS_VERSION);
-          await store.save();
-        } else if (sim) {
-          await sim.settings.save({ ...patch, settingsVersion: SETTINGS_VERSION });
+          scheduleDiskSave();
+        } else if (simActive) {
+          const { getSimBackend, getSimHandle } = await import('../sim/mockBackend');
+          getSimBackend();
+          const sim = getSimHandle();
+          if (sim) {
+            if (typeof patch.minimizeToTray === 'boolean') {
+              sim.backend.setMinimizeToTray(patch.minimizeToTray);
+            }
+            if (typeof patch.liveCadenceMs === 'number') {
+              sim.backend.setLiveCadence(patch.liveCadenceMs);
+            }
+            await sim.settings.save({ ...patch, settingsVersion: SETTINGS_VERSION });
+          }
+          if (!cancelledRef.current) setSaveError(null);
         }
-        setSaveError(null);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         console.warn('[useSettings] failed to persist settings:', msg);
-        setSaveError(msg);
+        if (!cancelledRef.current) setSaveError(msg);
       }
     };
 
@@ -252,9 +367,9 @@ export function useSettingsState(): SettingsContextValue {
     const queued = saveQueue.current.catch(() => undefined).then(persist);
     saveQueue.current = queued.then(() => undefined, () => undefined);
     await queued;
-  }, [store]);
+  }, [store, scheduleDiskSave]);
 
-  return { settings, save, loaded, error, saveError };
+  return { settings, save, loaded, error, saveError, dismissSaveError };
 }
 
 /** Provides the app-wide settings instance to every `useSettings()` consumer. */

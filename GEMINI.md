@@ -1,58 +1,53 @@
-# GEMINI.md — Antigravity Project Configuration
+# GEMINI.md — Monitorers Local Workspace
 
-> **Architecture & invariants**: See `AGENTS.md` (always-loaded alongside this file).
-> Where they disagree, trust the source code.
+Windows-only local real-time system monitor: Rust/Tauri v2 backend (PDH, WMI, `sysinfo`, DXGI, NVML/NVAPI) streaming telemetry over Tauri IPC to a React/TypeScript/Recharts frontend. **All application code lives in `sys-monitor-tauri/`.**
 
-## OpenSpec Workflow
+## Subsystem Rules
 
-This repo uses **OpenSpec** as its spec-driven change workflow. Non-trivial work goes
-through `openspec/changes/`; specs live in `openspec/specs/`; archived changes in
-`openspec/changes/archive/`.
+Detailed invariants auto-load by glob from `.agents/rules/`:
+- `.agents/rules/rust-backend.md` — `sys-monitor-tauri/src-tauri/**/*.rs`
+- `.agents/rules/react-frontend.md` — `sys-monitor-tauri/src/**/*.{ts,tsx,css}`
 
-The workflow is powered by the openspec CLI (`openspec` command) and a set of
-**Antigravity skills** available in `.agents/skills/`:
+## Commands
 
-| Skill                    | When to activate                                                      |
-|--------------------------|-----------------------------------------------------------------------|
-| `openspec-propose`       | User wants to start a new change / proposal                           |
-| `openspec-apply-change`  | User wants to implement tasks from an existing change                 |
-| `openspec-explore`       | User wants to think through an idea or problem (no implementation)    |
-| `openspec-update-change` | User wants to revise planning artifacts of an existing change         |
-| `openspec-sync-specs`    | User wants to sync delta specs from a change into main specs          |
-| `openspec-archive-change`| User wants to finalize and archive a completed change                 |
+From repo root (`d:\Documents\tryPython\monitorers`):
+```powershell
+.\start-local.ps1              # Incremental release build (if stale) + install to %LOCALAPPDATA%\Monitorers\ + launch
+.\start-local.ps1 -Shortcut    # Same + create/update Start Menu shortcut
+.\start-local.ps1 -DesktopShortcut # Same + create/update Desktop shortcut
+npm run install:desktop        # Install + Start Menu & Desktop shortcuts + launch
+npm run dev                    # Full Tauri dev app (Vite + Rust hot reload)
+npm run dev:ui                 # Browser-only mock UI at http://127.0.0.1:1420
+npm run check                  # Canonical fast verification gate (frontend + Rust)
+```
 
-### Triggering skills
+From `sys-monitor-tauri/`:
+```bash
+npm run check                  # node scripts/verify.mjs fast
+npm run typecheck              # tsc --noEmit
+npm run typecheck:test         # tsc -p tsconfig.test.json --noEmit
+npm run typecheck:e2e          # tsc -p e2e/tsconfig.json --noEmit
+npm run lint                   # oxlint src e2e (React hooks rules)
+npm test -- --run              # Vitest unit/component suite
+npm run build                  # tsc && vite build
+npm run e2e                    # Playwright UI tests against Vite mock harness
+node scripts/verify.mjs full   # fast + e2e + tauri build --no-bundle
+```
 
-Antigravity activates skills automatically based on context. You can also invoke them
-explicitly by describing what you want:
+From `sys-monitor-tauri/src-tauri/` (real-hardware Rust probes & checks):
+```bash
+cargo fmt -- --check
+cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo run --example adapter_probe
+cargo run --example startup_probe
+cargo run --example cadence_probe -- --secs 90 --check -
+cargo test --ignored cadence_real_hardware
+```
 
-- "propose a change for X" → `openspec-propose`
-- "apply / implement the Y change" → `openspec-apply-change`
-- "let's explore / think through Z" → `openspec-explore`
-- "update the change plan" → `openspec-update-change`
-- "sync the specs" → `openspec-sync-specs`
-- "archive the change" → `openspec-archive-change`
+## Local Workflow & Core Seams
 
-### Slash-command equivalents (reference for migration from other tools)
-
-If you are used to OpenCode (`/opsx-*`) or Claude (`/opsx:*`) slash commands,
-the mapping to Antigravity skills is:
-
-| Old command           | Antigravity equivalent                        |
-|-----------------------|-----------------------------------------------|
-| `/opsx-propose`       | Ask: "propose a change for …"                 |
-| `/opsx-apply`         | Ask: "apply/implement the … change"           |
-| `/opsx-explore`       | Ask: "let's explore …"                        |
-| `/opsx-update`        | Ask: "update the … change plan"               |
-| `/opsx-sync`          | Ask: "sync specs for the … change"            |
-| `/opsx-archive`       | Ask: "archive the … change"                   |
-
-## CI / Quality Gates
-
-Always pass before committing (see `AGENTS.md` for commands):
-
-- **Rust changed**: `cargo test`, `cargo fmt -- --check`, `cargo clippy -- -D warnings`
-- **Frontend changed**: `npx tsc --noEmit`, `npm test -- --run`, `npm run build`
-- **Sim code changed**: `npm run sim:typecheck`
-
-Run commands from `sys-monitor-tauri/` (Rust commands from `sys-monitor-tauri/src-tauri/`).
+- **Installed binary discipline:** Never launch long-lived sessions directly out of `target\release\` (locks `.exe` on rebuilds). Use `.\start-local.ps1`, which stops any running `%LOCALAPPDATA%\Monitorers\sys-monitor-tauri.exe`, copies the fresh binary there, and launches detached.
+- **IPC schema lockstep:** `SCHEMA_VERSION = 9` (`src-tauri/src/collector/snapshot.rs`), `EXPECTED_SCHEMA_VERSION = 9` (`src/hooks/useMetrics.ts`), and `MOCK_SCHEMA_VERSION = 9` (`src/sim/mockBackend.ts`) must always match; `LIFECYCLE_SCHEMA_VERSION = 1` (`collector/supervisor.rs`) must match `EXPECTED_LIFECYCLE_SCHEMA_VERSION = 1`.
+- **Single-clock & 1 Hz history rule:** `HistoryStore` commits only on full ticks (1 Hz) using one monotonic clock `(wall_origin_ms, Instant)`; `live_cadence` (`250`/`1000`/`2000`/`5000` ms) scales live emission only. Frontend never uses `Date.now()`.
+- **UX/DX/AX principle:** Cut taglines, helper text, and secondary labels. Elevate user, developer, and agent experience together without breaking contracts.

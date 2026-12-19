@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo } from 'react';
+import { lazy, memo, Suspense, useMemo } from 'react';
 import { Cpu, GripVertical, HardDrive, MemoryStick, Monitor, Network } from 'lucide-react';
 import type { DraggableAttributes, DraggableSyntheticListeners } from '@dnd-kit/core';
 import type { ViewMode } from '../utils';
@@ -92,7 +92,7 @@ function tint(color: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-export function MetricCard({
+export const MetricCard = memo(function MetricCard({
   id,
   title,
   subtitle,
@@ -384,4 +384,4 @@ export function MetricCard({
       )}
     </div>
   );
-}
+});

@@ -7,20 +7,24 @@ pub mod snapshot;
 pub mod supervisor;
 
 pub use cpu::query_cpu_temp_c;
-pub use disk::{disk_display_name, physical_disk_list, query_disk_models_wmi};
+pub use disk::{
+    disk_display_name, physical_disk_list, query_disk_info_ioctl, query_disk_models_wmi,
+    query_drive_letter_ioctl,
+};
 pub use gpu::is_nvidia_gpu;
 pub use gpu::query_gpu_utilization_pdh;
-pub use gpu::{enumerate_gpu_adapters, GpuAdapterCatalog};
+pub use gpu::{enumerate_gpu_adapters, GpuAdapterCatalog, GpuPollEntry};
 #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
 pub use nvidia::query_nvidia_gpu_temp;
 pub use run_loop::{
-    panic_message_of, run_collector_loop, LoopLimit, LoopOutcome, TickTiming, WmiBootstrap,
-    TICK_INTERVAL,
+    panic_message_of, run_collector_loop, run_collector_loop_with_options, LoopLimit, LoopOptions,
+    LoopOutcome, TickTiming, WmiBootstrap, TICK_INTERVAL,
 };
 pub use snapshot::{
-    build_history_payload, build_snapshot, clamp_window_secs, is_full_poll_tick,
-    slice_aligned_history, slice_history, slice_timestamps, timestamp_window_range, DiskHistory,
-    DiskSnapshot, GpuHistory, GpuSnapshot, HistoryPayload, MetricsSnapshot, SCHEMA_VERSION,
+    build_history_payload, build_snapshot, clamp_window_secs, compute_sensor_health,
+    is_full_poll_tick, slice_aligned_history, slice_history, slice_timestamps,
+    timestamp_window_range, DegradedSensorInputs, DiskHistory, DiskSnapshot, GpuHistory,
+    GpuSnapshot, HistoryPayload, MetricsSnapshot, SCHEMA_VERSION,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -69,8 +73,8 @@ pub fn new_pdh_gpu_query() -> Option<crate::state::PdhHandles> {
             return None;
         }
 
-        // GPU 3D counter — non-fatal if it fails (disk counters are independent).
-        let path_3d = windows::core::w!(r"\GPU Engine(*engtype_3D*)\Utilization Percentage");
+        // GPU engine counter (all engine types) — non-fatal if it fails (disk counters are independent).
+        let path_3d = windows::core::w!(r"\GPU Engine(*)\Utilization Percentage");
         let mut counter_3d = PDH_HCOUNTER::default();
         let gpu_3d_counter = if PdhAddEnglishCounterW(query, path_3d, 0, &mut counter_3d) == 0 {
             Some(counter_3d)
@@ -224,11 +228,6 @@ pub fn poll(
     let cpu_usage = collector.system.global_cpu_usage().clamp(0.0, 100.0_f32) as f64;
 
     let cpu_temp_c = query_cpu_temp_cached(&mut collector.cpu_temp_cache, wmi_con);
-    if cpu_temp_c.is_none() {
-        collector.cpu_temp_error_lock.get_or_init(|| {
-            eprintln!("[Thermal] CPU temperature unavailable (Win32_PerfFormattedData_Counters_ThermalZoneInformation not present or empty).");
-        });
-    }
 
     // Memory
     collector.system.refresh_memory();
@@ -241,6 +240,9 @@ pub fn poll(
     };
     let mem_used_gb = used_mem as f64 / (1024.0 * 1024.0 * 1024.0);
     let mem_total_gb = total_mem as f64 / (1024.0 * 1024.0 * 1024.0);
+
+    // Self-process overhead (1 Hz full tick, Win32 PDH/sysinfo-free)
+    let overhead = collector.self_overhead.sample();
 
     // Network
     let refresh_started = std::time::Instant::now();
@@ -280,32 +282,15 @@ pub fn poll(
 
     let gpu_updates = gpu::query_gpu_utilization_pdh(
         &collector.pdh,
-        &collector.gpu_error_lock,
+        &collector.gpu_unknown_vendor_lock,
+        &collector.gpu_dxgi_error_lock,
         &mut collector.gpu_adapters,
         &mut collector.gpu_adapters_last_refresh,
     );
     let gpu_read_failed = gpu_updates.is_none();
     let gpu_updates = gpu_updates.unwrap_or_default();
 
-    #[cfg(feature = "nvml")]
-    collector.retry_nvml_if_due();
-    #[cfg(feature = "nvml")]
-    let nvidia_telemetry = if let Some(ref nvml) = collector.nvml {
-        let readings = nvidia::query_nvml(nvml);
-        collector.mark_nvidia_enrichment();
-        Some(nvidia::reconcile_nvml_readings(&gpu_updates, &readings))
-    } else {
-        Some(HashMap::new())
-    };
-
-    #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
-    let nvidia_telemetry = nvidia::nvapi_telemetry_for(
-        &gpu_updates,
-        nvidia::query_nvidia_gpu_temp(collector.nvapi_initialized),
-    );
-
-    #[cfg(not(any(feature = "nvml", feature = "nvapi")))]
-    let nvidia_telemetry = None;
+    let nvidia_telemetry = poll_nvidia_telemetry(collector, &gpu_updates, true);
 
     crate::state::RawPoll {
         cpu_usage,
@@ -329,6 +314,124 @@ pub fn poll(
         pdh_ok: pdh_collected_ok,
         net_recv_kib_s,
         net_sent_kib_s,
+        self_cpu_pct: overhead.self_cpu_pct,
+        self_ram_mb: overhead.self_ram_mb,
+        self_webview_cpu_pct: overhead.self_webview_cpu_pct,
+        self_webview_ram_mb: overhead.self_webview_ram_mb,
+    }
+}
+
+fn advance_nvidia_standby_state(
+    nvidia_standby: &mut bool,
+    nvidia_idle_streak: &mut u32,
+    nvidia_runtime_error: &mut bool,
+    has_nvidia_gpu: bool,
+    active_load: bool,
+    is_full_tick: bool,
+) -> (bool, bool, bool) {
+    // Returns (should_poll_nvidia, just_woke, entered_standby_now)
+    if !has_nvidia_gpu {
+        *nvidia_idle_streak = 0;
+        return (false, false, false);
+    }
+    if active_load {
+        let just_woke = *nvidia_standby;
+        *nvidia_idle_streak = 0;
+        *nvidia_standby = false;
+        *nvidia_runtime_error = false;
+        return (true, just_woke, false);
+    }
+    if *nvidia_standby {
+        return (false, false, false);
+    }
+    if is_full_tick {
+        *nvidia_idle_streak = nvidia_idle_streak.saturating_add(1);
+        if *nvidia_idle_streak >= crate::state::NVIDIA_IDLE_STANDBY_TICKS {
+            *nvidia_standby = true;
+            *nvidia_runtime_error = false;
+            return (false, false, true);
+        }
+    }
+    (true, false, false)
+}
+
+pub(crate) fn poll_nvidia_telemetry(
+    collector: &mut crate::state::CollectorState,
+    gpu_updates: &[GpuPollEntry],
+    is_full_tick: bool,
+) -> Option<HashMap<String, crate::state::NvidiaTelemetry>> {
+    let has_nvidia_gpu = gpu_updates
+        .iter()
+        .any(|entry| entry.vendor == crate::hardware::GpuVendor::Nvidia);
+    let active_load = gpu::has_active_nvidia_load(gpu_updates);
+
+    let (should_poll, just_woke, entered_standby) = advance_nvidia_standby_state(
+        &mut collector.nvidia_standby,
+        &mut collector.nvidia_idle_streak,
+        &mut collector.nvidia_runtime_error,
+        has_nvidia_gpu,
+        active_load,
+        is_full_tick,
+    );
+
+    if entered_standby {
+        return Some(HashMap::new());
+    }
+    if !should_poll {
+        return None;
+    }
+    if !is_full_tick && !just_woke && !collector.nvidia_enrichment_due() {
+        return None;
+    }
+
+    #[cfg(feature = "nvml")]
+    {
+        collector.retry_nvml_if_due();
+        collector.mark_nvidia_enrichment();
+        let Some(ref nvml) = collector.nvml else {
+            return Some(HashMap::new());
+        };
+        let res = nvidia::query_nvml(nvml);
+        match res.status {
+            nvidia::NvmlHealthStatus::Ok => {
+                collector.nvidia_expected_unavailable = false;
+                collector.nvidia_runtime_error = false;
+                Some(nvidia::reconcile_nvml_readings(gpu_updates, &res.readings))
+            }
+            nvidia::NvmlHealthStatus::Standby => {
+                collector.nvidia_standby = true;
+                collector.nvidia_runtime_error = false;
+                Some(HashMap::new())
+            }
+            nvidia::NvmlHealthStatus::Unavailable => {
+                collector.nvidia_expected_unavailable = true;
+                collector.nvidia_runtime_error = false;
+                Some(HashMap::new())
+            }
+            nvidia::NvmlHealthStatus::UnexpectedError => {
+                collector.nvidia_runtime_error = true;
+                Some(HashMap::new())
+            }
+        }
+    }
+
+    #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
+    {
+        if (just_woke || collector.nvidia_enrichment_due()) && !collector.nvidia_standby {
+            collector.mark_nvidia_enrichment();
+            nvidia::nvapi_telemetry_for(
+                gpu_updates,
+                nvidia::query_nvidia_gpu_temp(collector.nvapi_initialized),
+            )
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(feature = "nvml", feature = "nvapi")))]
+    {
+        let _ = just_woke;
+        None
     }
 }
 
@@ -339,6 +442,10 @@ pub fn commit_cpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
     push_history(&mut store.cpu_history, poll.cpu_usage, MAX_HISTORY);
     store.cpu_temp_c = poll.cpu_temp_c;
     store.cpu_latest = Some(poll.cpu_usage);
+    store.self_cpu_pct = poll.self_cpu_pct;
+    store.self_ram_mb = poll.self_ram_mb;
+    store.self_webview_cpu_pct = poll.self_webview_cpu_pct;
+    store.self_webview_ram_mb = poll.self_webview_ram_mb;
 }
 
 /// Commit only GPU-related fields from a RawPoll into HistoryStore (full tick).
@@ -376,14 +483,20 @@ pub fn commit_gpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
     let mut next_latest: HashMap<String, f64> = HashMap::new();
 
     // Keys present in this poll: fresh history append, miss counter reset.
-    for (key, display_name, util) in &poll.gpu_updates {
-        let util = util.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+    for entry in &poll.gpu_updates {
+        let key = &entry.key;
+        let display_name = &entry.display_name;
+        let util = entry
+            .util
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 100.0));
         let mut hist = existing
             .remove(key)
             .map(|(_, h)| h)
             .unwrap_or_else(|| VecDeque::with_capacity(MAX_HISTORY));
         push_history(&mut hist, util, MAX_HISTORY);
         next_entries.push((key.clone(), display_name.clone(), hist));
+        store.gpu_vendors.insert(key.clone(), entry.vendor.clone());
         if let Some(value) = util.or_else(|| store.gpu_latest.get(key).copied()) {
             next_latest.insert(key.clone(), value);
         }
@@ -406,6 +519,7 @@ pub fn commit_gpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
             *miss += 1;
             if *miss >= PRUNE_MISS_THRESHOLD {
                 store.gpu_miss_count.remove(&key);
+                store.gpu_vendors.remove(&key);
             } else {
                 push_history(&mut hist, None, MAX_HISTORY);
                 if let Some(v) = store.gpu_latest.get(&key) {
@@ -450,9 +564,12 @@ pub fn commit_gpu_scalar(store: &mut crate::state::HistoryStore, poll: &crate::s
     // (otherwise their latest value vanishes on the 3 non-full ticks between
     // full polls, even though their history and entry are still live).
     let mut next: HashMap<String, f64> = store.gpu_latest.clone();
-    for (key, _, util) in &poll.gpu_updates {
-        if let Some(value) = util.filter(|v| v.is_finite()) {
-            next.insert(key.clone(), value.clamp(0.0, 100.0));
+    for entry in &poll.gpu_updates {
+        store
+            .gpu_vendors
+            .insert(entry.key.clone(), entry.vendor.clone());
+        if let Some(value) = entry.util.filter(|v| v.is_finite()) {
+            next.insert(entry.key.clone(), value.clamp(0.0, 100.0));
         }
     }
     store.gpu_latest = next;
@@ -557,10 +674,20 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    fn gpu_poll_entry(key: &str, display_name: &str, util: Option<f64>) -> GpuPollEntry {
+        GpuPollEntry {
+            key: key.to_string(),
+            display_name: display_name.to_string(),
+            vendor: crate::hardware::GpuVendor::Unknown,
+            kind: crate::hardware::GpuKind::Unknown,
+            util,
+        }
+    }
+
     fn device_poll(value: f64) -> crate::state::RawPoll {
         crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".into(), "GPU 0".into(), Some(value))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(value))],
             disk_display_order: vec!["C:".into()],
             disk_active: HashMap::from([("C:".into(), Some(value))]),
             ..Default::default()
@@ -638,7 +765,7 @@ mod tests {
         let mut store = crate::state::HistoryStore::new("test");
         commit_devices_at(&mut store, &device_poll(25.0), 1_000);
         let mut invalid = device_poll(0.0);
-        invalid.gpu_updates[0].2 = None;
+        invalid.gpu_updates[0].util = None;
         invalid.disk_active.insert("C:".into(), None);
         for tick in 1..=PRUNE_MISS_THRESHOLD + 1 {
             commit_devices_at(&mut store, &invalid, 1_000 + tick as u64 * 1_000);
@@ -819,7 +946,7 @@ mod tests {
         let mut store = crate::state::HistoryStore::new("test");
         let poll = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(150.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(150.0))],
             nvidia_telemetry: Some(std::collections::HashMap::from([(
                 "gpu0".to_string(),
                 crate::state::NvidiaTelemetry {
@@ -844,7 +971,7 @@ mod tests {
         store.gpu_latest.insert("gpu0".to_string(), 42.0);
         let poll = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu1".to_string(), "GPU 1".to_string(), Some(50.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu1", "GPU 1", Some(50.0))],
             ..Default::default()
         };
         commit_gpu_scalar(&mut store, &poll);
@@ -875,7 +1002,7 @@ mod tests {
         store.gpu_latest.insert("gpu0".to_string(), 999.0); // stale value
         let poll = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(65.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(65.0))],
             ..Default::default()
         };
         commit_gpu(&mut store, &poll);
@@ -1020,7 +1147,7 @@ mod tests {
         let mut store = crate::state::HistoryStore::new("test");
         let gpu0 = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(50.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(50.0))],
             ..Default::default()
         };
         commit_gpu(&mut store, &gpu0);
@@ -1030,7 +1157,7 @@ mod tests {
         // hot-plug); gpu1 is what the poll reports now. gpu0 misses start.
         let gpu1 = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu1".to_string(), "GPU 1".to_string(), Some(60.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu1", "GPU 1", Some(60.0))],
             ..Default::default()
         };
         for _ in 0..PRUNE_MISS_THRESHOLD - 1 {
@@ -1061,7 +1188,7 @@ mod tests {
         let mut store = crate::state::HistoryStore::new("test");
         let present = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(50.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(50.0))],
             ..Default::default()
         };
         commit_gpu(&mut store, &present);
@@ -1089,7 +1216,7 @@ mod tests {
             &mut store,
             &crate::state::RawPoll {
                 pdh_ok: true,
-                gpu_updates: vec![("last-gpu".into(), "GPU".into(), Some(50.0))],
+                gpu_updates: vec![gpu_poll_entry("last-gpu", "GPU", Some(50.0))],
                 ..Default::default()
             },
         );
@@ -1124,8 +1251,8 @@ mod tests {
         let poll = crate::state::RawPoll {
             pdh_ok: true,
             gpu_updates: vec![
-                ("gpu-b".to_string(), "GPU B".to_string(), Some(40.0)),
-                ("gpu-a".to_string(), "GPU A".to_string(), Some(30.0)),
+                gpu_poll_entry("gpu-b", "GPU B", Some(40.0)),
+                gpu_poll_entry("gpu-a", "GPU A", Some(30.0)),
             ],
             ..Default::default()
         };
@@ -1133,7 +1260,7 @@ mod tests {
 
         let poll2 = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu-c".to_string(), "GPU C".to_string(), Some(55.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu-c", "GPU C", Some(55.0))],
             ..Default::default()
         };
         commit_gpu(&mut store, &poll2);
@@ -1230,7 +1357,7 @@ mod tests {
         // First, a successful poll establishes baseline
         let good_poll = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(45.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(45.0))],
             ..Default::default()
         };
         commit_gpu(&mut store, &good_poll);
@@ -1241,7 +1368,7 @@ mod tests {
         // Now a PDH-failed tick with a different value (should be ignored)
         let bad_poll = crate::state::RawPoll {
             pdh_ok: false,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(0.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(0.0))],
             ..Default::default()
         };
         commit_gpu(&mut store, &bad_poll);
@@ -1272,7 +1399,7 @@ mod tests {
         );
         let bad_poll = crate::state::RawPoll {
             pdh_ok: false,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(0.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(0.0))],
             nvidia_telemetry: Some(std::collections::HashMap::from([(
                 "gpu0".to_string(),
                 crate::state::NvidiaTelemetry {
@@ -1352,7 +1479,7 @@ mod tests {
         // PDH-failed scalar poll
         let bad_poll = crate::state::RawPoll {
             pdh_ok: false,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(0.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(0.0))],
             ..Default::default()
         };
         commit_gpu_scalar(&mut store, &bad_poll);
@@ -1372,7 +1499,7 @@ mod tests {
         // PDH-successful scalar poll with new value
         let good_poll = crate::state::RawPoll {
             pdh_ok: true,
-            gpu_updates: vec![("gpu0".to_string(), "GPU 0".to_string(), Some(60.0))],
+            gpu_updates: vec![gpu_poll_entry("gpu0", "GPU 0", Some(60.0))],
             ..Default::default()
         };
         commit_gpu_scalar(&mut store, &good_poll);
@@ -1400,5 +1527,88 @@ mod tests {
             normalize_network_rate(0, std::time::Duration::from_secs(2)),
             0.0
         );
+    }
+
+    #[test]
+    fn test_rtd3_standby_backoff_and_instant_wakeup() {
+        let mut standby = true;
+        let mut idle_streak = 0;
+        let mut runtime_err = false;
+
+        // Starts in standby: idle GPU never polls NVML/NVAPI
+        assert_eq!(
+            advance_nvidia_standby_state(
+                &mut standby,
+                &mut idle_streak,
+                &mut runtime_err,
+                true,
+                false,
+                true
+            ),
+            (false, false, false)
+        );
+        assert!(standby);
+
+        // Active load (> 0.05%) wakes immediately even on off-tick
+        runtime_err = true;
+        assert_eq!(
+            advance_nvidia_standby_state(
+                &mut standby,
+                &mut idle_streak,
+                &mut runtime_err,
+                true,
+                true,
+                false
+            ),
+            (true, true, false)
+        );
+        assert!(!standby);
+        assert!(!runtime_err);
+        assert_eq!(idle_streak, 0);
+
+        // Off-ticks while idle do NOT advance the 1 Hz idle streak
+        for _ in 0..3 {
+            assert_eq!(
+                advance_nvidia_standby_state(
+                    &mut standby,
+                    &mut idle_streak,
+                    &mut runtime_err,
+                    true,
+                    false,
+                    false
+                ),
+                (true, false, false)
+            );
+            assert_eq!(idle_streak, 0);
+        }
+
+        // 4 idle 1 Hz ticks stay awake; 5th idle 1 Hz tick enters standby & clears stale telemetry
+        for tick in 1..crate::state::NVIDIA_IDLE_STANDBY_TICKS {
+            assert_eq!(
+                advance_nvidia_standby_state(
+                    &mut standby,
+                    &mut idle_streak,
+                    &mut runtime_err,
+                    true,
+                    false,
+                    true
+                ),
+                (true, false, false)
+            );
+            assert_eq!(idle_streak, tick);
+            assert!(!standby);
+        }
+        assert_eq!(
+            advance_nvidia_standby_state(
+                &mut standby,
+                &mut idle_streak,
+                &mut runtime_err,
+                true,
+                false,
+                true
+            ),
+            (false, false, true)
+        );
+        assert!(standby);
     }
 }

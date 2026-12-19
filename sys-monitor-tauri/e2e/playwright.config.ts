@@ -15,7 +15,7 @@ export default defineConfig({
   workers: 1,
   reporter: 'html',
   use: {
-    baseURL: 'http://127.0.0.1:5180',
+    baseURL: 'http://127.0.0.1:1420',
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
     video: 'retain-on-failure',
@@ -30,7 +30,7 @@ export default defineConfig({
     // Vite only — the mock-data path (isTauri() === false). Starting the full
     // Tauri app here adds nothing: the webview can't be driven by Playwright.
     command: 'npm run dev',
-    url: 'http://127.0.0.1:5180',
+    url: 'http://127.0.0.1:1420',
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
   },

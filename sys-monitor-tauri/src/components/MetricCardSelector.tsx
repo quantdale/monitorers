@@ -141,6 +141,7 @@ export function MetricCardSelector({ items, hiddenIds, onToggle, triggerRef: ext
           fontSize: type.label,
           fontWeight: 600,
           fontFamily: fontSans,
+          fontVariantNumeric: 'tabular-nums',
           display: 'inline-flex',
           alignItems: 'center',
           gap: 7,

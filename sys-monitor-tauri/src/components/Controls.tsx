@@ -13,6 +13,8 @@ interface ButtonProps {
   'aria-expanded'?: boolean;
   'aria-controls'?: string;
   'aria-busy'?: boolean;
+  'aria-pressed'?: boolean;
+  'aria-haspopup'?: 'dialog' | 'menu' | 'listbox' | 'tree' | 'grid' | boolean;
   'data-testid'?: string;
   ref?: Ref<HTMLButtonElement>;
 }

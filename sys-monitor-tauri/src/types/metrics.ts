@@ -81,6 +81,12 @@ export interface MetricsSnapshot {
   net_recv_kib_s: number;
   net_sent_kib_s: number;
   gpus: GpuSnapshot[];
+  degraded_sensors: string[];
+  unavailable_sensors: string[];
+  self_cpu_pct: number | null;
+  self_ram_mb: number | null;
+  self_webview_cpu_pct: number | null;
+  self_webview_ram_mb: number | null;
 }
 
 export interface DiskHistory {
@@ -125,4 +131,10 @@ export interface HistoryPayload {
   net_recv: number[];
   net_sent: number[];
   gpus: GpuHistory[];
+  degraded_sensors: string[];
+  unavailable_sensors: string[];
+  self_cpu_pct: number | null;
+  self_ram_mb: number | null;
+  self_webview_cpu_pct: number | null;
+  self_webview_ram_mb: number | null;
 }

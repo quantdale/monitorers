@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use sys_monitor_tauri::cadence::{check_records, parse_jsonl, CadenceRecord};
 use sys_monitor_tauri::collector::{
-    physical_disk_list, run_collector_loop, LoopLimit, WmiBootstrap,
+    physical_disk_list, query_disk_info_ioctl, run_collector_loop, LoopLimit, WmiBootstrap,
 };
-use sys_monitor_tauri::hardware::{DiskInfo, DiskKind};
+use sys_monitor_tauri::hardware::{disk_kind_of, DiskInfo};
 use sys_monitor_tauri::sensor::{CpuSensorProvider, GpuSensorProvider, SensorRegistry};
 use sys_monitor_tauri::state::{CollectorState, HistoryStore, SafeHistoryStore};
 
@@ -83,6 +83,8 @@ fn main() {
         // Full profile (GPUs + physical-disk list), mirroring main.rs setup.
         let _ = sys_monitor_tauri::collector::collect_pdh(&collector_state);
         let physical = physical_disk_list(&collector_state.sysinfo_disks, &collector_state.pdh);
+        let ioctl_info =
+            query_disk_info_ioctl(&collector_state.sysinfo_disks, &collector_state.pdh);
         let disk_infos: Option<Vec<DiskInfo>> = if physical.is_empty() {
             None
         } else {
@@ -90,15 +92,19 @@ fn main() {
                 physical
                     .into_iter()
                     .map(|(disk_key, kind, sysinfo_name, _drive_index)| {
-                        let k = match kind {
-                            sysinfo::DiskKind::SSD => DiskKind::Ssd,
-                            sysinfo::DiskKind::HDD => DiskKind::Hdd,
-                            _ => DiskKind::Unknown,
-                        };
+                        let ioctl = ioctl_info.get(&disk_key);
+                        let name = ioctl
+                            .and_then(|(m, _)| m.as_deref())
+                            .filter(|m| !m.trim().is_empty())
+                            .map(str::to_string)
+                            .unwrap_or(sysinfo_name);
+                        let kind = ioctl
+                            .and_then(|(_, k)| k.clone())
+                            .unwrap_or_else(|| disk_kind_of(&kind));
                         DiskInfo {
                             key: disk_key,
-                            name: sysinfo_name,
-                            kind: k,
+                            name,
+                            kind,
                         }
                     })
                     .collect(),
@@ -108,6 +114,10 @@ fn main() {
             Some(&collector_state.pdh),
             disk_infos.clone(),
             &collector_state.cpu_identity,
+            Some((
+                &mut collector_state.gpu_adapters,
+                &mut collector_state.gpu_adapters_last_refresh,
+            )),
         );
 
         let store = SafeHistoryStore::new(HistoryStore::new(&cpu_name));
@@ -127,6 +137,7 @@ fn main() {
             &mut registry,
             &store,
             Some(limit),
+            None,
             None,
             |timing| last_timing.set(timing),
             |_state, _wmi| {},

@@ -1,6 +1,7 @@
 // Pure card-identity logic extracted from App.tsx so the dashboard and sidebar
 // stable-key schemes are unit-testable without a full render.
 import type { SlicedHistory } from './hooks/useMetrics';
+import { slugifyKey } from './utils';
 
 /** Minimal shape these helpers need — a subset of SlicedHistory. */
 export type CardMetricsShape = Pick<SlicedHistory, 'disks' | 'gpus' | 'net_recv' | 'net_sent'>;
@@ -110,7 +111,7 @@ export function migrateLegacyGpuCardOrder(
     const current = prefix + gpu.key;
     addAlias(current, current);
     if (gpu.name) {
-      const legacy = prefix + gpu.name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+      const legacy = prefix + slugifyKey(gpu.name);
       addAlias(legacy, current);
     }
     const fullLuid = /^0x[\da-f]{8}_(0x[\da-f]{8})$/i.exec(gpu.key);

@@ -1,4 +1,335 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_MORE_DATA};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows::Win32::System::Ioctl::{
+    PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+    STORAGE_PROPERTY_QUERY,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+
+use crate::hardware::DiskKind;
+use crate::state::OwnedHandle;
+
+// ── NON-ADMIN WIN32 DEVICEIOCONTROL DISK MODEL & BUS LOOKUP ──────────────────
+
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x00560000;
+const BUS_TYPE_NVME: u32 = 17;
+const MAX_IOCTL_BUFFER_BYTES: usize = 64 * 1024;
+const VOLUME_EXTENT_HEADER_BYTES: usize = 8;
+const DISK_EXTENT_STRIDE_BYTES: usize = 24;
+const STORAGE_DESCRIPTOR_MIN_BYTES: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StorageDeviceInfo {
+    model: Option<String>,
+    kind: Option<DiskKind>,
+}
+
+fn open_device_zero_access_with(
+    path: &str,
+    opener: impl FnOnce(&[u16], u32) -> Option<OwnedHandle>,
+) -> Option<OwnedHandle> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // Strict non-admin invariant: dwDesiredAccess MUST be 0 (FILE_ANY_ACCESS).
+    opener(&wide, 0)
+}
+
+fn open_device_zero_access(path: &str) -> Option<OwnedHandle> {
+    open_device_zero_access_with(path, |wide, desired_access| {
+        debug_assert_eq!(desired_access, 0);
+        // SAFETY: `wide` is nul-terminated UTF-16, `desired_access` is 0
+        // (no elevation required), and any returned non-invalid HANDLE is
+        // wrapped immediately in `OwnedHandle` which closes it on Drop.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .ok()?;
+        if handle.is_invalid() {
+            None
+        } else {
+            Some(OwnedHandle(handle))
+        }
+    })
+}
+
+fn u64_slice_as_bytes(buf: &[u64]) -> &[u8] {
+    // SAFETY: `u64` has alignment 8 and size 8; viewing its initialized memory
+    // as `u8` of length `buf.len() * 8` is valid for any initialized `&[u64]`.
+    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) }
+}
+
+fn parse_volume_disk_extents(buf: &[u8]) -> Vec<u32> {
+    if buf.len() < VOLUME_EXTENT_HEADER_BYTES {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let mut disk_numbers = Vec::new();
+    for i in 0..count {
+        let Some(start) = i
+            .checked_mul(DISK_EXTENT_STRIDE_BYTES)
+            .and_then(|off| VOLUME_EXTENT_HEADER_BYTES.checked_add(off))
+        else {
+            break;
+        };
+        let Some(end) = start.checked_add(DISK_EXTENT_STRIDE_BYTES) else {
+            break;
+        };
+        if end > buf.len() {
+            break;
+        }
+        let disk_num =
+            u32::from_le_bytes([buf[start], buf[start + 1], buf[start + 2], buf[start + 3]]);
+        if !disk_numbers.contains(&disk_num) {
+            disk_numbers.push(disk_num);
+        }
+    }
+    disk_numbers
+}
+
+fn read_cstr_at(buf: &[u8], offset: usize) -> Option<String> {
+    if offset == 0 || offset >= buf.len() {
+        return None;
+    }
+    let tail = &buf[offset..];
+    let nul_pos = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    let raw = String::from_utf8_lossy(&tail[..nul_pos]);
+    let sanitized: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
+fn combine_vendor_product(vendor: Option<String>, product: Option<String>) -> Option<String> {
+    match (vendor, product) {
+        (Some(v), Some(p)) => {
+            if p.to_ascii_lowercase().starts_with(&v.to_ascii_lowercase()) {
+                Some(p)
+            } else {
+                Some(format!("{v} {p}"))
+            }
+        }
+        (None, Some(p)) => Some(p),
+        (Some(v), None) => Some(v),
+        (None, None) => None,
+    }
+}
+
+fn parse_storage_device_descriptor(buf: &[u8]) -> Option<StorageDeviceInfo> {
+    if buf.len() < STORAGE_DESCRIPTOR_MIN_BYTES {
+        return None;
+    }
+    let vendor_off = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
+    let product_off = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
+    let bus_type = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
+
+    let vendor = read_cstr_at(buf, vendor_off);
+    let product = read_cstr_at(buf, product_off);
+    let model = combine_vendor_product(vendor, product);
+    let kind = if bus_type == BUS_TYPE_NVME {
+        Some(DiskKind::Nvme)
+    } else {
+        None
+    };
+    Some(StorageDeviceInfo { model, kind })
+}
+
+fn query_volume_disk_extents(drive_letter: &str) -> Vec<u32> {
+    let Some(root) = root_drive_letter(drive_letter) else {
+        return Vec::new();
+    };
+    let path = format!(r"\\.\{root}");
+    let Some(handle) = open_device_zero_access(&path) else {
+        return Vec::new();
+    };
+
+    let mut buf = vec![0u64; 16]; // 128 bytes (header + 4 extents)
+    for attempt in 0..2 {
+        let mut bytes_returned: u32 = 0;
+        let out_bytes = buf.len().saturating_mul(8).min(MAX_IOCTL_BUFFER_BYTES) as u32;
+        // SAFETY: `handle.0` is an open volume HANDLE owned by `OwnedHandle`,
+        // `buf` is 8-byte aligned `Vec<u64>` matching `VOLUME_DISK_EXTENTS`
+        // alignment with byte length `out_bytes`, and `bytes_returned` is stack-local.
+        let res = unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                None,
+                0,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                out_bytes,
+                Some(&mut bytes_returned),
+                None,
+            )
+        };
+        if res.is_ok() {
+            let valid_len = (bytes_returned as usize).min(buf.len() * 8);
+            return parse_volume_disk_extents(&u64_slice_as_bytes(&buf)[..valid_len]);
+        }
+        // SAFETY: `GetLastError` reads thread-local Win32 error code set by `DeviceIoControl`.
+        let err = unsafe { GetLastError() };
+        if attempt == 0 && err == ERROR_MORE_DATA {
+            let raw = u64_slice_as_bytes(&buf);
+            let needed_bytes = if raw.len() >= 4 {
+                let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+                VOLUME_EXTENT_HEADER_BYTES
+                    .saturating_add(count.saturating_mul(DISK_EXTENT_STRIDE_BYTES))
+                    .clamp(256, MAX_IOCTL_BUFFER_BYTES)
+            } else {
+                1024
+            };
+            buf.resize(needed_bytes.div_ceil(8), 0);
+            continue;
+        }
+        break;
+    }
+    Vec::new()
+}
+
+fn query_physical_drive_ioctl(disk_number: u32) -> Option<StorageDeviceInfo> {
+    let path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let handle = open_device_zero_access(&path)?;
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+
+    let mut buf = vec![0u64; 128]; // 1024 bytes initial buffer
+    for attempt in 0..2 {
+        let mut bytes_returned: u32 = 0;
+        let out_bytes = buf.len().saturating_mul(8).min(MAX_IOCTL_BUFFER_BYTES) as u32;
+        // SAFETY: `handle.0` is an open PhysicalDrive HANDLE owned by `OwnedHandle`,
+        // `query` is initialized `STORAGE_PROPERTY_QUERY`, and `buf` is 8-byte
+        // aligned `Vec<u64>` of byte length `out_bytes` (`>= STORAGE_DEVICE_DESCRIPTOR`
+        // alignment). `bytes_returned` bounds all subsequent slice reads.
+        let res = unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some((&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>()),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                out_bytes,
+                Some(&mut bytes_returned),
+                None,
+            )
+        };
+        if res.is_err() {
+            return None;
+        }
+        let valid_len = (bytes_returned as usize).min(buf.len() * 8);
+        let bytes = &u64_slice_as_bytes(&buf)[..valid_len];
+        if bytes.len() >= 8 {
+            let descriptor_size =
+                u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            if attempt == 0 && descriptor_size > buf.len() * 8 {
+                let capped = descriptor_size.min(MAX_IOCTL_BUFFER_BYTES);
+                buf.resize(capped.div_ceil(8), 0);
+                continue;
+            }
+        }
+        return parse_storage_device_descriptor(bytes);
+    }
+    None
+}
+
+/// Query model name + NVMe bus kind for a single root drive letter (e.g. `"C:"`)
+/// via non-admin Win32 `DeviceIoControl` (`dwDesiredAccess = 0`).
+pub fn query_drive_letter_ioctl(drive_letter: &str) -> Option<(Option<String>, Option<DiskKind>)> {
+    let disk_nums = query_volume_disk_extents(drive_letter);
+    let mut model = None;
+    let mut kind = None;
+    for disk_num in disk_nums {
+        if let Some(info) = query_physical_drive_ioctl(disk_num) {
+            if model.is_none() {
+                model = info.model;
+            }
+            if kind.is_none() {
+                kind = info.kind;
+            }
+        }
+    }
+    (model.is_some() || kind.is_some()).then_some((model, kind))
+}
+
+/// Fast synchronous non-admin IOCTL lookup mapping each disk key (e.g. `"C:"`
+/// or `"C: D:"`) to `(model, kind)`. Falls back to `sysinfo::Disks` drive
+/// letters when PDH disk counters are empty or unavailable.
+pub fn query_disk_info_ioctl(
+    disks: &sysinfo::Disks,
+    pdh: &crate::state::PdhHandles,
+) -> HashMap<String, (Option<String>, Option<DiskKind>)> {
+    let mut drive_cache: HashMap<u32, Option<StorageDeviceInfo>> = HashMap::new();
+    let mut result = HashMap::new();
+
+    let physical = physical_disk_list(disks, pdh);
+    let entries: Vec<(String, Option<u32>)> = if !physical.is_empty() {
+        physical
+            .into_iter()
+            .map(|(key, _, _, idx)| (key, idx))
+            .collect()
+    } else {
+        let mut letters: Vec<String> = known_drive_letters(disks).into_keys().collect();
+        letters.sort();
+        letters.into_iter().map(|l| (l, None)).collect()
+    };
+
+    for (disk_key, drive_index) in entries {
+        let mut disk_nums = Vec::new();
+        for token in disk_key.split_whitespace() {
+            for num in query_volume_disk_extents(token) {
+                if !disk_nums.contains(&num) {
+                    disk_nums.push(num);
+                }
+            }
+        }
+        if disk_nums.is_empty() {
+            if let Some(idx) = drive_index {
+                disk_nums.push(idx);
+            }
+        }
+        let mut model = None;
+        let mut kind = None;
+        for num in disk_nums {
+            let info = drive_cache
+                .entry(num)
+                .or_insert_with(|| query_physical_drive_ioctl(num));
+            if let Some(ref dev) = info {
+                if model.is_none() {
+                    model = dev.model.clone();
+                }
+                if kind.is_none() {
+                    kind = dev.kind.clone();
+                }
+            }
+        }
+        if model.is_some() || kind.is_some() {
+            result.insert(disk_key, (model, kind));
+        }
+    }
+
+    result
+}
 
 // ── WMI DISK MODEL (Win32_DiskDrive) ─────────────────────────────────────────
 
@@ -73,8 +404,23 @@ struct DriveLetterInfo {
     name: String,
 }
 
+/// Extract a drive letter (e.g. "C:") ONLY from a root drive mount point
+/// (`"C:"` or `"C:\\"`). Folder-mounted volumes like `"C:\\mnt\\data"` are
+/// ignored so they never overwrite the root volume's drive-letter entry.
+fn root_drive_letter(mount_point: &str) -> Option<String> {
+    let mount_upper = mount_point.to_uppercase();
+    let bytes = mount_upper.as_bytes();
+    let is_root = (bytes.len() == 2 && bytes[1] == b':')
+        || (bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\');
+    if is_root && bytes[0].is_ascii_alphabetic() {
+        Some(mount_upper[..2].to_string())
+    } else {
+        None
+    }
+}
+
 /// Build a map from drive letter (e.g. "C:") to sysinfo disk info, for every
-/// sysinfo disk whose mount point is a drive-letter path. Shared by
+/// sysinfo disk whose mount point is a root drive-letter path. Shared by
 /// `physical_disk_list()` and `poll_disk()`, which both resolve PDH-reported
 /// drive letters back to known sysinfo disks; `poll_disk()` only needs the
 /// key set (membership checks), while `physical_disk_list()` also needs kind
@@ -83,10 +429,8 @@ struct DriveLetterInfo {
 fn known_drive_letters(disks: &sysinfo::Disks) -> HashMap<String, DriveLetterInfo> {
     let mut map = HashMap::new();
     for d in disks.list() {
-        let mount = d.mount_point().to_string_lossy().to_string();
-        let mount_upper = mount.to_uppercase();
-        if mount_upper.len() >= 2 && mount_upper.as_bytes()[1] == b':' {
-            let letter = mount_upper[..2].to_string();
+        let mount = d.mount_point().to_string_lossy();
+        if let Some(letter) = root_drive_letter(&mount) {
             map.insert(
                 letter,
                 DriveLetterInfo {
@@ -496,5 +840,145 @@ mod tests {
         assert_eq!(instance_to_known_letters("_Total", &known), None);
         assert_eq!(instance_to_known_letters("1", &known), None);
         assert_eq!(instance_to_known_letters("", &known), None);
+    }
+
+    // --- root_drive_letter (folder-mount exclusion) ---
+
+    #[test]
+    fn test_root_drive_letter_accepts_only_root_mounts_and_ignores_folder_mounts() {
+        assert_eq!(root_drive_letter("C:\\"), Some("C:".to_string()));
+        assert_eq!(root_drive_letter("d:"), Some("D:".to_string()));
+        assert_eq!(root_drive_letter("e:\\"), Some("E:".to_string()));
+
+        // Folder-mounted volumes must NOT overwrite the root drive entry.
+        assert_eq!(root_drive_letter("C:\\mnt\\data"), None);
+        assert_eq!(root_drive_letter("C:\\mnt\\data\\"), None);
+        assert_eq!(root_drive_letter("C:\\Windows\\System32"), None);
+        assert_eq!(root_drive_letter("/mnt/data"), None);
+        assert_eq!(root_drive_letter(""), None);
+        assert_eq!(root_drive_letter("1:\\"), None);
+    }
+
+    // --- IOCTL zero-access invariant & binary descriptor parsers ---
+
+    #[test]
+    fn open_device_zero_access_passes_dw_desired_access_zero() {
+        let mut observed_access = None;
+        let mut observed_wide = Vec::new();
+        let handle = open_device_zero_access_with(r"\\.\C:", |wide, access| {
+            observed_access = Some(access);
+            observed_wide = wide.to_vec();
+            None
+        });
+        assert!(handle.is_none());
+        assert_eq!(observed_access, Some(0));
+        assert_eq!(observed_wide.last(), Some(&0));
+    }
+
+    #[test]
+    fn win32_ioctl_struct_layouts_match_binary_offsets() {
+        use windows::Win32::System::Ioctl::{
+            DISK_EXTENT, STORAGE_DEVICE_DESCRIPTOR, VOLUME_DISK_EXTENTS,
+        };
+        assert_eq!(std::mem::size_of::<DISK_EXTENT>(), DISK_EXTENT_STRIDE_BYTES);
+        assert_eq!(
+            std::mem::offset_of!(VOLUME_DISK_EXTENTS, Extents),
+            VOLUME_EXTENT_HEADER_BYTES
+        );
+        assert_eq!(std::mem::offset_of!(DISK_EXTENT, DiskNumber), 0);
+        assert_eq!(std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, Size), 4);
+        assert_eq!(
+            std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset),
+            12
+        );
+        assert_eq!(
+            std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset),
+            16
+        );
+        assert_eq!(std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType), 28);
+    }
+
+    #[test]
+    fn parse_volume_disk_extents_handles_single_spanned_and_truncated_buffers() {
+        assert!(parse_volume_disk_extents(&[]).is_empty());
+        assert!(parse_volume_disk_extents(&[1, 0, 0, 0]).is_empty());
+
+        // 2 extents: DiskNumber 1 and DiskNumber 0
+        let mut buf = vec![0u8; 8 + 2 * 24];
+        buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..36].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_volume_disk_extents(&buf), vec![1, 0]);
+
+        // Truncated second extent must not be read
+        buf.truncate(8 + 24 + 4);
+        assert_eq!(parse_volume_disk_extents(&buf), vec![1]);
+    }
+
+    #[test]
+    fn parse_storage_device_descriptor_extracts_nvme_and_deduplicates_vendor() {
+        assert_eq!(parse_storage_device_descriptor(&[0u8; 31]), None);
+
+        let mut buf = vec![0u8; 128];
+        buf[4..8].copy_from_slice(&128u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&40u32.to_le_bytes()); // vendor offset
+        buf[16..20].copy_from_slice(&56u32.to_le_bytes()); // product offset
+        buf[28..32].copy_from_slice(&BUS_TYPE_NVME.to_le_bytes());
+        buf[40..48].copy_from_slice(b"Samsung\0");
+        buf[56..82].copy_from_slice(b"Samsung  SSD 990  PRO 2TB\0");
+
+        let parsed = parse_storage_device_descriptor(&buf).unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("Samsung SSD 990 PRO 2TB"));
+        assert_eq!(parsed.kind, Some(DiskKind::Nvme));
+
+        // Non-redundant vendor + non-NVMe bus (SATA = 11)
+        let mut sata_buf = vec![0u8; 128];
+        sata_buf[12..16].copy_from_slice(&40u32.to_le_bytes());
+        sata_buf[16..20].copy_from_slice(&56u32.to_le_bytes());
+        sata_buf[28..32].copy_from_slice(&11u32.to_le_bytes());
+        sata_buf[40..44].copy_from_slice(b"WDC\0");
+        sata_buf[56..70].copy_from_slice(b"WD40EFRX-68N\0\0");
+
+        let sata = parse_storage_device_descriptor(&sata_buf).unwrap();
+        assert_eq!(sata.model.as_deref(), Some("WDC WD40EFRX-68N"));
+        assert_eq!(sata.kind, None);
+
+        // Out-of-bounds offsets are safely ignored
+        let mut oob = vec![0u8; 32];
+        oob[12..16].copy_from_slice(&999u32.to_le_bytes());
+        oob[16..20].copy_from_slice(&0u32.to_le_bytes());
+        oob[28..32].copy_from_slice(&17u32.to_le_bytes());
+        let oob_info = parse_storage_device_descriptor(&oob).unwrap();
+        assert_eq!(oob_info.model, None);
+        assert_eq!(oob_info.kind, Some(DiskKind::Nvme));
+    }
+
+    #[test]
+    fn parse_volume_disk_extents_bounds_u32_max_count_without_oom() {
+        let mut buf = vec![0u8; 8 + 24];
+        buf[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        buf[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(parse_volume_disk_extents(&buf), vec![3]);
+    }
+
+    #[test]
+    fn parse_storage_device_descriptor_handles_u32_max_offset_control_bytes_and_no_nul() {
+        // Offset == u32::MAX safely yields None without overflow
+        let mut max_off = vec![0u8; 40];
+        max_off[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        max_off[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        let parsed_max = parse_storage_device_descriptor(&max_off).unwrap();
+        assert_eq!(parsed_max.model, None);
+
+        // Control bytes sanitized to spaces and missing NUL terminator bounded by buf.len()
+        let payload = b"WD\x01BLACK\t\nSN850X\x071TB ";
+        let mut raw_buf = vec![0u8; 36 + payload.len()];
+        raw_buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        raw_buf[16..20].copy_from_slice(&36u32.to_le_bytes());
+        raw_buf[28..32].copy_from_slice(&BUS_TYPE_NVME.to_le_bytes());
+        raw_buf[36..].copy_from_slice(payload);
+        let parsed_ctrl = parse_storage_device_descriptor(&raw_buf).unwrap();
+        assert_eq!(parsed_ctrl.model.as_deref(), Some("WD BLACK SN850X 1TB"));
+        assert_eq!(parsed_ctrl.kind, Some(DiskKind::Nvme));
     }
 }

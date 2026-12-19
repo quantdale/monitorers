@@ -90,7 +90,7 @@ test('long connection diagnostics wrap inside the minimum window', async ({ page
   await page.evaluate(() => {
     window.__SIM__!.backend.getHistory = () => Promise.reject(new Error('ConnectionDiagnostic'.repeat(25)));
   });
-  await page.getByRole('combobox').selectOption('300');
+  await page.getByRole('combobox', { name: 'History time range' }).selectOption('300');
   await expect(errorPanel(page)).toContainText('ConnectionDiagnostic');
   await expect(retryButton(page)).toBeEnabled();
   await retryButton(page).scrollIntoViewIfNeeded();
@@ -117,7 +117,7 @@ test('an unanswered history request times out and can be retried', async ({ page
       return readHistory(windowSecs);
     };
   });
-  await page.getByRole('combobox').selectOption('300');
+  await page.getByRole('combobox', { name: 'History time range' }).selectOption('300');
   await page.clock.fastForward(10_000);
   await expect(errorPanel(page)).toContainText('history request timed out');
   await expect(retryButton(page)).toBeEnabled();

@@ -2,18 +2,87 @@
 // Modern replacement for NVAPI; provides temperature, power, VRAM, fan, clock.
 
 #[cfg(feature = "nvml")]
-use nvml_wrapper::Nvml;
+use nvml_wrapper::{error::NvmlError, Nvml};
 
 #[cfg(feature = "nvml")]
-pub fn init_nvml() -> Option<Nvml> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NvmlHealthStatus {
+    Ok,
+    Standby,
+    Unavailable,
+    UnexpectedError,
+}
+
+#[cfg(feature = "nvml")]
+#[derive(Clone, Debug)]
+pub struct NvmlQueryResult {
+    pub readings: Vec<NvmlDeviceReading>,
+    pub status: NvmlHealthStatus,
+}
+
+#[cfg(feature = "nvml")]
+impl Default for NvmlQueryResult {
+    fn default() -> Self {
+        Self {
+            readings: Vec::new(),
+            status: NvmlHealthStatus::Ok,
+        }
+    }
+}
+
+#[cfg(feature = "nvml")]
+pub fn classify_nvml_error(err: &NvmlError) -> NvmlHealthStatus {
+    match err {
+        NvmlError::GpuLost => NvmlHealthStatus::Standby,
+        NvmlError::NotSupported
+        | NvmlError::NoPermission
+        | NvmlError::LibraryNotFound
+        | NvmlError::DriverNotLoaded
+        | NvmlError::Uninitialized => NvmlHealthStatus::Unavailable,
+        _ => NvmlHealthStatus::UnexpectedError,
+    }
+}
+
+#[cfg(feature = "nvml")]
+fn log_nvml_error_once(status: NvmlHealthStatus, context: &str, err: &NvmlError) {
+    use std::sync::OnceLock;
+    match status {
+        NvmlHealthStatus::Ok => {}
+        NvmlHealthStatus::Standby => {
+            static STANDBY_LOGGED: OnceLock<()> = OnceLock::new();
+            STANDBY_LOGGED.get_or_init(|| {
+                eprintln!("[NVML] dGPU entered RTD3/D3cold standby during {context}: {err}");
+            });
+        }
+        NvmlHealthStatus::Unavailable => {
+            static UNAVAILABLE_LOGGED: OnceLock<()> = OnceLock::new();
+            UNAVAILABLE_LOGGED.get_or_init(|| {
+                eprintln!("[NVML] Unavailable in user mode during {context}: {err}");
+            });
+        }
+        NvmlHealthStatus::UnexpectedError => {
+            static ERROR_LOGGED: OnceLock<()> = OnceLock::new();
+            ERROR_LOGGED.get_or_init(|| {
+                eprintln!("[NVML] Unexpected error during {context}: {err}");
+            });
+        }
+    }
+}
+
+#[cfg(feature = "nvml")]
+pub fn init_nvml() -> Result<Nvml, NvmlHealthStatus> {
     match Nvml::init() {
         Ok(nvml) => {
-            eprintln!("[NVML] Initialized successfully");
-            Some(nvml)
+            static INIT_LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            INIT_LOGGED.get_or_init(|| {
+                eprintln!("[NVML] Initialized successfully");
+            });
+            Ok(nvml)
         }
         Err(e) => {
-            eprintln!("[NVML] Init failed: {e}");
-            None
+            let status = classify_nvml_error(&e);
+            log_nvml_error_once(status, "init", &e);
+            Err(status)
         }
     }
 }
@@ -36,44 +105,171 @@ fn is_nvml_nvidia_device(name: &str) -> bool {
 }
 
 #[cfg(feature = "nvml")]
-pub fn query_nvml(nvml: &Nvml) -> Vec<NvmlDeviceReading> {
+fn map_nvml_sensor_result<T>(
+    context: &str,
+    res: Result<T, NvmlError>,
+) -> Result<Option<T>, NvmlHealthStatus> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) => match classify_nvml_error(&err) {
+            NvmlHealthStatus::Standby => {
+                log_nvml_error_once(NvmlHealthStatus::Standby, context, &err);
+                Err(NvmlHealthStatus::Standby)
+            }
+            NvmlHealthStatus::Unavailable => Ok(None),
+            NvmlHealthStatus::UnexpectedError => {
+                log_nvml_error_once(NvmlHealthStatus::UnexpectedError, context, &err);
+                Err(NvmlHealthStatus::UnexpectedError)
+            }
+            NvmlHealthStatus::Ok => Ok(None),
+        },
+    }
+}
+
+#[cfg(feature = "nvml")]
+fn map_nvml_fan_result(res: Result<u32, NvmlError>) -> Result<Option<u32>, NvmlHealthStatus> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        // Laptops with EC-managed fans often report InvalidArg for fan index 0.
+        Err(NvmlError::InvalidArg) => Ok(None),
+        other => map_nvml_sensor_result("fan_speed", other),
+    }
+}
+
+#[cfg(feature = "nvml")]
+pub fn query_nvml(nvml: &Nvml) -> NvmlQueryResult {
     use nvml_wrapper::enum_wrappers::device::{Clock, ClockId, TemperatureSensor};
 
-    let count = nvml.device_count().unwrap_or(0);
+    let count = match nvml.device_count() {
+        Ok(count) => count,
+        Err(err) => {
+            let status = classify_nvml_error(&err);
+            log_nvml_error_once(status, "device_count", &err);
+            return NvmlQueryResult {
+                readings: Vec::new(),
+                status,
+            };
+        }
+    };
+
     let mut readings = Vec::new();
     for idx in 0..count {
-        let Ok(device) = nvml.device_by_index(idx) else {
-            continue;
+        let device = match nvml.device_by_index(idx) {
+            Ok(device) => device,
+            Err(err) => {
+                let status = classify_nvml_error(&err);
+                log_nvml_error_once(status, "device_by_index", &err);
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                };
+            }
         };
-        let Ok(name) = device.name() else {
-            continue;
+        let name = match device.name() {
+            Ok(name) => name,
+            Err(err) => {
+                let status = classify_nvml_error(&err);
+                log_nvml_error_once(status, "device.name", &err);
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                };
+            }
         };
         if !is_nvml_nvidia_device(&name) {
             continue;
         }
-        let (mem_used_mb, mem_total_mb) = match device.memory_info() {
-            Ok(m) => (Some(m.used / 1024 / 1024), Some(m.total / 1024 / 1024)),
-            Err(_) => (None, None),
+        let mem = match map_nvml_sensor_result("memory_info", device.memory_info()) {
+            Ok(mem) => mem,
+            Err(status) => {
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                }
+            }
         };
-        let pci_bus_id = device.pci_info().ok().map(|info| info.bus_id);
+        let (mem_used_mb, mem_total_mb) = match mem {
+            Some(m) => (Some(m.used / 1024 / 1024), Some(m.total / 1024 / 1024)),
+            None => (None, None),
+        };
+        let pci_bus_id = match map_nvml_sensor_result("pci_info", device.pci_info()) {
+            Ok(info) => info.map(|i| i.bus_id),
+            Err(status) => {
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                }
+            }
+        };
+        let uuid = match map_nvml_sensor_result("uuid", device.uuid()) {
+            Ok(uuid) => uuid,
+            Err(status) => {
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                }
+            }
+        };
+        let temp_c =
+            match map_nvml_sensor_result("temperature", device.temperature(TemperatureSensor::Gpu))
+            {
+                Ok(temp) => temp.map(|t| t as f64),
+                Err(status) => {
+                    return NvmlQueryResult {
+                        readings: Vec::new(),
+                        status,
+                    }
+                }
+            };
+        let power_w = match map_nvml_sensor_result("power_usage", device.power_usage()) {
+            Ok(power) => power.map(|mw| mw as f64 / 1000.0),
+            Err(status) => {
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                }
+            }
+        };
+        let fan_speed_pct = match map_nvml_fan_result(device.fan_speed(0)) {
+            Ok(fan) => fan,
+            Err(status) => {
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                }
+            }
+        };
+        let clock_mhz = match map_nvml_sensor_result(
+            "clock",
+            device.clock(Clock::Graphics, ClockId::Current),
+        ) {
+            Ok(clock) => clock,
+            Err(status) => {
+                return NvmlQueryResult {
+                    readings: Vec::new(),
+                    status,
+                }
+            }
+        };
+
         readings.push(NvmlDeviceReading {
             name,
-            uuid: device.uuid().ok(),
+            uuid,
             pci_bus_id,
             telemetry: crate::state::NvidiaTelemetry {
-                temp_c: device
-                    .temperature(TemperatureSensor::Gpu)
-                    .ok()
-                    .map(|t| t as f64),
-                power_w: device.power_usage().ok().map(|mw| mw as f64 / 1000.0),
+                temp_c,
+                power_w,
                 mem_used_mb,
                 mem_total_mb,
-                fan_speed_pct: device.fan_speed(0).ok(),
-                clock_mhz: device.clock(Clock::Graphics, ClockId::Current).ok(),
+                fan_speed_pct,
+                clock_mhz,
             },
         });
     }
-    readings
+    NvmlQueryResult {
+        readings,
+        status: NvmlHealthStatus::Ok,
+    }
 }
 
 #[cfg(feature = "nvml")]
@@ -106,13 +302,13 @@ fn reading_identity_matches(key: &str, reading: &NvmlDeviceReading) -> bool {
 /// PCI identity. This makes it impossible for GPU A's telemetry to be shown on
 /// GPU B merely because it was enumerated first.
 #[cfg(feature = "nvml")]
-pub fn reconcile_nvml_readings<T>(
-    gpu_updates: &[(String, String, T)],
+pub fn reconcile_nvml_readings(
+    gpu_updates: &[crate::collector::GpuPollEntry],
     readings: &[NvmlDeviceReading],
 ) -> std::collections::HashMap<String, crate::state::NvidiaTelemetry> {
-    let nvidia_gpus: Vec<_> = gpu_updates
+    let nvidia_gpus: Vec<&crate::collector::GpuPollEntry> = gpu_updates
         .iter()
-        .filter(|(_, name, _)| crate::collector::is_nvidia_gpu(name))
+        .filter(|entry| entry.vendor == crate::hardware::GpuVendor::Nvidia)
         .collect();
     let mut result = std::collections::HashMap::new();
     let mut used_keys = std::collections::HashSet::new();
@@ -122,14 +318,14 @@ pub fn reconcile_nvml_readings<T>(
     // malformed or duplicated NVML identity can never overwrite another card's
     // telemetry.
     for (reading_index, reading) in readings.iter().enumerate() {
-        let candidates: Vec<&(String, String, T)> = nvidia_gpus
+        let candidates: Vec<&crate::collector::GpuPollEntry> = nvidia_gpus
             .iter()
             .copied()
-            .filter(|(key, _, _)| reading_identity_matches(key, reading))
-            .filter(|(key, _, _)| !used_keys.contains(key))
+            .filter(|entry| reading_identity_matches(&entry.key, reading))
+            .filter(|entry| !used_keys.contains(&entry.key))
             .collect();
         if candidates.len() == 1 {
-            let key = candidates[0].0.clone();
+            let key = candidates[0].key.clone();
             result.insert(key.clone(), reading.telemetry.clone());
             used_keys.insert(key);
             matched_readings.insert(reading_index);
@@ -151,15 +347,16 @@ pub fn reconcile_nvml_readings<T>(
                 !matched_readings.contains(index) && normalized_gpu_name(&other.name) == normalized
             })
             .count();
-        let candidates: Vec<&(String, String, T)> = nvidia_gpus
+        let candidates: Vec<&crate::collector::GpuPollEntry> = nvidia_gpus
             .iter()
             .copied()
-            .filter(|(key, name, _)| {
-                !used_keys.contains(key) && normalized_gpu_name(name) == normalized
+            .filter(|entry| {
+                !used_keys.contains(&entry.key)
+                    && normalized_gpu_name(&entry.display_name) == normalized
             })
             .collect();
         if same_name_readings == 1 && candidates.len() == 1 {
-            let key = candidates[0].0.clone();
+            let key = candidates[0].key.clone();
             result.insert(key.clone(), reading.telemetry.clone());
             used_keys.insert(key);
             matched_readings.insert(reading_index);
@@ -181,17 +378,17 @@ use std::collections::HashMap;
 /// than a guess. Shared by the full-poll path (`collector::poll`) and the GPU
 /// sensor provider so the association policy lives in exactly one place.
 #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
-pub fn nvapi_telemetry_for<T>(
-    gpu_updates: &[(String, String, T)],
+pub fn nvapi_telemetry_for(
+    gpu_updates: &[crate::collector::GpuPollEntry],
     temp: Option<f32>,
 ) -> Option<HashMap<String, crate::state::NvidiaTelemetry>> {
     let candidates: Vec<_> = gpu_updates
         .iter()
-        .filter(|(_, name, _)| crate::collector::is_nvidia_gpu(name))
+        .filter(|entry| entry.vendor == crate::hardware::GpuVendor::Nvidia)
         .collect();
     Some(match (candidates.as_slice(), temp) {
-        ([(key, _, _)], Some(temp)) => std::iter::once((
-            key.clone(),
+        ([entry], Some(temp)) => std::iter::once((
+            entry.key.clone(),
             crate::state::NvidiaTelemetry {
                 temp_c: Some(temp as f64),
                 ..Default::default()
@@ -267,13 +464,12 @@ pub fn query_nvidia_gpu_temp(nvapi_initialized: bool) -> Option<f32> {
 
         // Query thermal settings. Use NVAPI_THERMAL_TARGET_ALL (15) to get all sensors,
         // then pick the GPU core sensor (target == NVAPI_THERMAL_TARGET_GPU).
-        let mut thermal: NV_GPU_THERMAL_SETTINGS = std::mem::zeroed();
-        thermal.version = NV_GPU_THERMAL_SETTINGS_VER;
-
         for handle in gpu_handles
             .iter()
             .take((gpu_count as usize).min(NVAPI_MAX_PHYSICAL_GPUS))
         {
+            let mut thermal: NV_GPU_THERMAL_SETTINGS = std::mem::zeroed();
+            thermal.version = NV_GPU_THERMAL_SETTINGS_VER;
             let status = NvAPI_GPU_GetThermalSettings(
                 *handle,
                 NVAPI_THERMAL_TARGET_ALL as u32,
@@ -355,9 +551,26 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "nvml", feature = "nvapi"))]
+    fn gpu_entry(
+        key: &str,
+        display_name: &str,
+        vendor: crate::hardware::GpuVendor,
+        util: f64,
+    ) -> crate::collector::GpuPollEntry {
+        crate::collector::GpuPollEntry {
+            key: key.to_string(),
+            display_name: display_name.to_string(),
+            vendor,
+            kind: crate::hardware::GpuKind::Discrete,
+            util: Some(util),
+        }
+    }
+
     #[cfg(feature = "nvml")]
     mod nvml_reconcile {
         use super::*;
+        use crate::hardware::GpuVendor;
 
         fn telemetry(temp_c: f64) -> crate::state::NvidiaTelemetry {
             crate::state::NvidiaTelemetry {
@@ -384,8 +597,8 @@ mod tests {
         #[test]
         fn distinct_names_are_associated_with_their_own_cards() {
             let updates = vec![
-                ("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0),
-                ("luid-b".to_string(), "GeForce RTX 4090".to_string(), 20.0),
+                gpu_entry("luid-a", "GeForce RTX 3060", GpuVendor::Nvidia, 10.0),
+                gpu_entry("luid-b", "GeForce RTX 4090", GpuVendor::Nvidia, 20.0),
             ];
             let readings = vec![
                 reading("GeForce RTX 3060", None, None, 51.0),
@@ -398,17 +611,30 @@ mod tests {
 
         #[test]
         fn unique_name_match_ignores_nvml_brand_prefix() {
-            let updates = vec![("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0)];
+            let updates = vec![gpu_entry(
+                "luid-a",
+                "GeForce RTX 3060",
+                GpuVendor::Nvidia,
+                10.0,
+            )];
             let readings = vec![reading("NVIDIA GeForce RTX 3060", None, None, 51.0)];
             let mapped = reconcile_nvml_readings(&updates, &readings);
             assert_eq!(mapped["luid-a"].temp_c, Some(51.0));
         }
 
         #[test]
+        fn stripped_datacenter_gpu_name_reconciles_via_pci_vendor() {
+            let updates = vec![gpu_entry("luid-a", "A100", GpuVendor::Nvidia, 10.0)];
+            let readings = vec![reading("NVIDIA A100", None, None, 58.0)];
+            let mapped = reconcile_nvml_readings(&updates, &readings);
+            assert_eq!(mapped["luid-a"].temp_c, Some(58.0));
+        }
+
+        #[test]
         fn duplicate_names_without_a_stable_identity_are_left_unmapped() {
             let updates = vec![
-                ("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0),
-                ("luid-b".to_string(), "GeForce RTX 3060".to_string(), 20.0),
+                gpu_entry("luid-a", "GeForce RTX 3060", GpuVendor::Nvidia, 10.0),
+                gpu_entry("luid-b", "GeForce RTX 3060", GpuVendor::Nvidia, 20.0),
             ];
             let readings = vec![
                 reading("GeForce RTX 3060", None, None, 51.0),
@@ -420,16 +646,8 @@ mod tests {
         #[test]
         fn uuid_or_pci_identity_wins_for_same_name_cards() {
             let updates = vec![
-                (
-                    "GPU-uuid-a".to_string(),
-                    "GeForce RTX 3060".to_string(),
-                    10.0,
-                ),
-                (
-                    "GPU-pci-b".to_string(),
-                    "GeForce RTX 3060".to_string(),
-                    20.0,
-                ),
+                gpu_entry("GPU-uuid-a", "GeForce RTX 3060", GpuVendor::Nvidia, 10.0),
+                gpu_entry("GPU-pci-b", "GeForce RTX 3060", GpuVendor::Nvidia, 20.0),
             ];
             let readings = vec![
                 reading("GeForce RTX 3060", Some("GPU-uuid-a"), None, 51.0),
@@ -443,8 +661,8 @@ mod tests {
         #[test]
         fn unmapped_reading_is_not_assigned_by_enumeration_order() {
             let updates = vec![
-                ("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0),
-                ("luid-b".to_string(), "GeForce RTX 3060".to_string(), 20.0),
+                gpu_entry("luid-a", "GeForce RTX 3060", GpuVendor::Nvidia, 10.0),
+                gpu_entry("luid-b", "GeForce RTX 3060", GpuVendor::Nvidia, 20.0),
             ];
             let readings = vec![reading("GeForce RTX 3060", Some("GPU-unknown"), None, 51.0)];
             assert!(reconcile_nvml_readings(&updates, &readings).is_empty());
@@ -452,9 +670,10 @@ mod tests {
 
         #[test]
         fn duplicate_direct_identity_is_not_allowed_to_overwrite_a_card() {
-            let updates = vec![(
-                "GPU-uuid-a".to_string(),
-                "GeForce RTX 3060".to_string(),
+            let updates = vec![gpu_entry(
+                "GPU-uuid-a",
+                "GeForce RTX 3060",
+                GpuVendor::Nvidia,
                 10.0,
             )];
             let readings = vec![
@@ -474,10 +693,16 @@ mod tests {
     #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
     mod nvapi_association {
         use super::*;
+        use crate::hardware::GpuVendor;
 
         #[test]
         fn single_candidate_receives_the_reading() {
-            let updates = vec![("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0)];
+            let updates = vec![gpu_entry(
+                "luid-a",
+                "GeForce RTX 3060",
+                GpuVendor::Nvidia,
+                10.0,
+            )];
             let mapped = nvapi_telemetry_for(&updates, Some(71.0));
             assert_eq!(mapped.unwrap()["luid-a"].temp_c, Some(71.0));
         }
@@ -485,8 +710,8 @@ mod tests {
         #[test]
         fn multiple_candidates_receive_nothing_rather_than_a_guess() {
             let updates = vec![
-                ("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0),
-                ("luid-b".to_string(), "GeForce RTX 4090".to_string(), 20.0),
+                gpu_entry("luid-a", "GeForce RTX 3060", GpuVendor::Nvidia, 10.0),
+                gpu_entry("luid-b", "GeForce RTX 4090", GpuVendor::Nvidia, 20.0),
             ];
             let mapped = nvapi_telemetry_for(&updates, Some(71.0));
             assert!(mapped.unwrap().is_empty());
@@ -494,14 +719,24 @@ mod tests {
 
         #[test]
         fn non_nvidia_candidates_are_ignored() {
-            let updates = vec![("luid-a".to_string(), "Radeon RX 6700 XT".to_string(), 10.0)];
+            let updates = vec![gpu_entry(
+                "luid-a",
+                "Radeon RX 6700 XT",
+                GpuVendor::Amd,
+                10.0,
+            )];
             let mapped = nvapi_telemetry_for(&updates, Some(71.0));
             assert!(mapped.unwrap().is_empty());
         }
 
         #[test]
         fn failed_reading_yields_empty_map_not_none() {
-            let updates = vec![("luid-a".to_string(), "GeForce RTX 3060".to_string(), 10.0)];
+            let updates = vec![gpu_entry(
+                "luid-a",
+                "GeForce RTX 3060",
+                GpuVendor::Nvidia,
+                10.0,
+            )];
             assert!(nvapi_telemetry_for(&updates, None).unwrap().is_empty());
         }
     }
@@ -580,6 +815,61 @@ mod tests {
         fn count_larger_than_array_is_clamped() {
             let sensors = [sensor(NVAPI_THERMAL_TARGET_GPU, 62)];
             assert_eq!(find_gpu_core_temp(&sensors, 99), Some(62.0));
+        }
+    }
+
+    #[cfg(feature = "nvml")]
+    mod nvml_classification {
+        use super::*;
+
+        #[test]
+        fn classifies_gpu_lost_as_standby_and_expected_errors_as_unavailable() {
+            assert_eq!(
+                classify_nvml_error(&NvmlError::GpuLost),
+                NvmlHealthStatus::Standby
+            );
+            for err in [
+                NvmlError::NotSupported,
+                NvmlError::NoPermission,
+                NvmlError::LibraryNotFound,
+                NvmlError::DriverNotLoaded,
+                NvmlError::Uninitialized,
+            ] {
+                assert_eq!(classify_nvml_error(&err), NvmlHealthStatus::Unavailable);
+            }
+            assert_eq!(
+                classify_nvml_error(&NvmlError::InvalidArg),
+                NvmlHealthStatus::UnexpectedError
+            );
+        }
+
+        #[test]
+        fn map_nvml_sensor_result_propagates_gpu_lost_and_yields_none_for_unsupported() {
+            assert_eq!(
+                map_nvml_sensor_result::<u32>("temperature", Err(NvmlError::GpuLost)),
+                Err(NvmlHealthStatus::Standby)
+            );
+            assert_eq!(
+                map_nvml_sensor_result::<u32>("fan_speed", Err(NvmlError::NotSupported)),
+                Ok(None)
+            );
+            assert_eq!(
+                map_nvml_sensor_result::<u32>("power_usage", Err(NvmlError::NoPermission)),
+                Ok(None)
+            );
+            assert_eq!(
+                map_nvml_sensor_result::<u32>("clock", Err(NvmlError::Unknown)),
+                Err(NvmlHealthStatus::UnexpectedError)
+            );
+            assert_eq!(
+                map_nvml_sensor_result::<u32>("temperature", Ok(54)),
+                Ok(Some(54))
+            );
+            assert_eq!(map_nvml_fan_result(Err(NvmlError::InvalidArg)), Ok(None));
+            assert_eq!(
+                map_nvml_fan_result(Err(NvmlError::GpuLost)),
+                Err(NvmlHealthStatus::Standby)
+            );
         }
     }
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { isTauri } from '../utils';
+import { isTauri, slugifyKey } from '../utils';
 
 export interface GpuProfileEntry {
   /** Stable backend identity; display name is presentation-only. */
@@ -33,7 +33,7 @@ export interface HardwareProfileState {
 }
 
 function fallbackKey(prefix: string, name: string): string {
-  return `${prefix}:${name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')}`;
+  return `${prefix}:${slugifyKey(name)}`;
 }
 
 function normalizeProfile(result: HardwareProfile | null): HardwareProfile | null {

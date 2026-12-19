@@ -1,11 +1,321 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sysinfo::{Disks, Networks, System};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 pub use crate::pdh::PdhHandles;
 
 use crate::hardware::{CpuIdentity, HardwareProfile};
+
+/// RAII wrapper for Win32 `HANDLE` values returned by `CreateFileW` or `OpenProcess`.
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a valid non-sentinel Win32 HANDLE owned solely
+            // by this wrapper and closed exactly once on Drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+// ── SelfOverheadTracker ──────────────────────────────────────────────────────
+// Lightweight Win32 footprint sampler for Monitorers + descendant WebView2
+// processes, avoiding `sysinfo` full process-table enumeration.
+
+const WEBVIEW_CHILD_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+fn filetime_to_100ns(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+pub(crate) fn find_descendant_webview_pids(
+    root_pid: u32,
+    entries: &[(u32, u32, &str)],
+) -> Vec<u32> {
+    let mut by_parent: HashMap<u32, Vec<(u32, &str)>> = HashMap::new();
+    for &(pid, parent_pid, exe_name) in entries {
+        if pid != 0 {
+            by_parent
+                .entry(parent_pid)
+                .or_default()
+                .push((pid, exe_name));
+        }
+    }
+
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut webview_pids = Vec::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = by_parent.get(&parent) {
+            for &(child_pid, exe_name) in children {
+                if !visited.insert(child_pid) {
+                    continue;
+                }
+                queue.push_back(child_pid);
+                if exe_name.eq_ignore_ascii_case("msedgewebview2.exe") {
+                    webview_pids.push(child_pid);
+                }
+            }
+        }
+    }
+    webview_pids.sort_unstable();
+    webview_pids
+}
+
+pub(crate) fn compute_pid_cpu_delta(
+    baselines: &mut HashMap<u32, (u64, u64)>,
+    pid: u32,
+    creation_100ns: u64,
+    total_cpu_100ns: u64,
+) -> u64 {
+    let delta = match baselines.get(&pid) {
+        Some(&(prev_creation, prev_cpu)) if prev_creation == creation_100ns => {
+            total_cpu_100ns.saturating_sub(prev_cpu)
+        }
+        _ => 0,
+    };
+    baselines.insert(pid, (creation_100ns, total_cpu_100ns));
+    delta
+}
+
+pub(crate) fn cpu_pct_from_100ns(delta_100ns: u64, elapsed_100ns: u128, num_cpus: usize) -> f64 {
+    if elapsed_100ns == 0 {
+        return 0.0;
+    }
+    let denom = (elapsed_100ns as f64) * (num_cpus.max(1) as f64);
+    ((delta_100ns as f64 / denom) * 100.0).clamp(0.0, 100.0)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SelfOverheadSample {
+    pub self_cpu_pct: Option<f64>,
+    pub self_ram_mb: Option<f64>,
+    pub self_webview_cpu_pct: Option<f64>,
+    pub self_webview_ram_mb: Option<f64>,
+}
+
+pub struct SelfOverheadTracker {
+    current_pid: u32,
+    num_cpus: usize,
+    cached_webview_pids: Vec<u32>,
+    last_pid_scan: Option<Instant>,
+    last_sample_at: Option<Instant>,
+    baselines: HashMap<u32, (u64, u64)>,
+}
+
+impl SelfOverheadTracker {
+    pub fn new(num_cpus: usize) -> Self {
+        let current_pid = std::process::id();
+        let mut tracker = Self {
+            current_pid,
+            num_cpus: num_cpus.max(1),
+            cached_webview_pids: Vec::new(),
+            last_pid_scan: None,
+            last_sample_at: None,
+            baselines: HashMap::new(),
+        };
+        tracker.prime();
+        tracker
+    }
+
+    fn prime(&mut self) {
+        let now = Instant::now();
+        // SAFETY: `GetCurrentProcess()` returns the constant pseudo-handle for
+        // the calling process and never needs closing.
+        let current_handle = unsafe { GetCurrentProcess() };
+        if let Some((creation, cpu_100ns, _)) = Self::sample_handle(current_handle) {
+            self.baselines
+                .insert(self.current_pid, (creation, cpu_100ns));
+        }
+        self.last_sample_at = Some(now);
+    }
+
+    fn refresh_webview_pids_if_due(&mut self, now: Instant) {
+        let due = self.last_pid_scan.is_none_or(|last| {
+            now.saturating_duration_since(last) >= WEBVIEW_CHILD_REFRESH_INTERVAL
+        });
+        if !due {
+            return;
+        }
+        self.last_pid_scan = Some(now);
+        self.cached_webview_pids = Self::scan_webview_children(self.current_pid);
+        self.baselines.retain(|&pid, _| {
+            pid == self.current_pid || self.cached_webview_pids.binary_search(&pid).is_ok()
+        });
+    }
+
+    fn scan_webview_children(root_pid: u32) -> Vec<u32> {
+        // SAFETY: `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` returns a
+        // snapshot handle owned by `OwnedHandle` and closed on Drop. `PROCESSENTRY32W`
+        // is initialized with `dwSize = size_of::<PROCESSENTRY32W>()` before passing
+        // to `Process32FirstW` / `Process32NextW`.
+        let Ok(raw_snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return Vec::new();
+        };
+        if raw_snap.is_invalid() {
+            return Vec::new();
+        }
+        let _snap = OwnedHandle(raw_snap);
+
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `raw_snap` is valid and `entry.dwSize` is initialized.
+        if unsafe { Process32FirstW(raw_snap, &mut entry) }.is_err() {
+            return Vec::new();
+        }
+
+        let mut owned_entries: Vec<(u32, u32, String)> = Vec::new();
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            owned_entries.push((entry.th32ProcessID, entry.th32ParentProcessID, exe));
+            // SAFETY: `raw_snap` is valid and `entry` was initialized by Process32FirstW.
+            if unsafe { Process32NextW(raw_snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+
+        let refs: Vec<(u32, u32, &str)> = owned_entries
+            .iter()
+            .map(|(pid, ppid, exe)| (*pid, *ppid, exe.as_str()))
+            .collect();
+        find_descendant_webview_pids(root_pid, &refs)
+    }
+
+    /// Returns `(creation_time_100ns, total_cpu_100ns, working_set_bytes)` for an open handle.
+    fn sample_handle(handle: HANDLE) -> Option<(u64, u64, u64)> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `handle` is a valid process handle with query-limited rights
+        // and all output FILETIME structs are stack-allocated.
+        if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+            .is_err()
+        {
+            return None;
+        }
+
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `handle` is valid and `pmc.cb` matches the struct size.
+        if unsafe {
+            GetProcessMemoryInfo(
+                handle,
+                &mut pmc,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+
+        let creation_100ns = filetime_to_100ns(creation);
+        let total_cpu_100ns = filetime_to_100ns(kernel).saturating_add(filetime_to_100ns(user));
+        Some((creation_100ns, total_cpu_100ns, pmc.WorkingSetSize as u64))
+    }
+
+    pub fn sample(&mut self) -> SelfOverheadSample {
+        let now = Instant::now();
+        self.refresh_webview_pids_if_due(now);
+
+        let elapsed_100ns = self
+            .last_sample_at
+            .map(|prev| now.saturating_duration_since(prev).as_nanos() / 100)
+            .unwrap_or(0);
+        self.last_sample_at = Some(now);
+
+        // SAFETY: `GetCurrentProcess()` returns the calling process pseudo-handle.
+        let main_handle = unsafe { GetCurrentProcess() };
+        let main_sample = Self::sample_handle(main_handle);
+        let (main_cpu_pct, main_ram_mb, main_ok) = match main_sample {
+            Some((creation, cpu_100ns, ws_bytes)) => {
+                let delta = compute_pid_cpu_delta(
+                    &mut self.baselines,
+                    self.current_pid,
+                    creation,
+                    cpu_100ns,
+                );
+                let cpu_pct = cpu_pct_from_100ns(delta, elapsed_100ns, self.num_cpus);
+                let ram_mb = ws_bytes as f64 / (1024.0 * 1024.0);
+                (cpu_pct, ram_mb, true)
+            }
+            None => (0.0, 0.0, false),
+        };
+
+        let mut webview_cpu_delta: u64 = 0;
+        let mut webview_ram_bytes: u64 = 0;
+        let mut webview_sampled_count: usize = 0;
+
+        for &pid in &self.cached_webview_pids {
+            // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION`
+            // opens a non-elevated query handle wrapped in `OwnedHandle` so it
+            // closes deterministically on Drop.
+            let Ok(raw_handle) =
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
+                continue;
+            };
+            if raw_handle.is_invalid() {
+                continue;
+            }
+            let handle = OwnedHandle(raw_handle);
+            if let Some((creation, cpu_100ns, ws_bytes)) = Self::sample_handle(handle.0) {
+                let delta = compute_pid_cpu_delta(&mut self.baselines, pid, creation, cpu_100ns);
+                webview_cpu_delta = webview_cpu_delta.saturating_add(delta);
+                webview_ram_bytes = webview_ram_bytes.saturating_add(ws_bytes);
+                webview_sampled_count += 1;
+            }
+        }
+
+        if webview_sampled_count > 0 {
+            let webview_cpu_pct =
+                cpu_pct_from_100ns(webview_cpu_delta, elapsed_100ns, self.num_cpus);
+            let webview_ram_mb = webview_ram_bytes as f64 / (1024.0 * 1024.0);
+            SelfOverheadSample {
+                self_cpu_pct: main_ok
+                    .then_some((main_cpu_pct + webview_cpu_pct).clamp(0.0, 100.0))
+                    .or(Some(webview_cpu_pct)),
+                self_ram_mb: main_ok
+                    .then_some(main_ram_mb + webview_ram_mb)
+                    .or(Some(webview_ram_mb)),
+                self_webview_cpu_pct: Some(webview_cpu_pct),
+                self_webview_ram_mb: Some(webview_ram_mb),
+            }
+        } else {
+            SelfOverheadSample {
+                self_cpu_pct: main_ok.then_some(main_cpu_pct),
+                self_ram_mb: main_ok.then_some(main_ram_mb),
+                self_webview_cpu_pct: None,
+                self_webview_ram_mb: None,
+            }
+        }
+    }
+}
 
 /// Per-device Nvidia enrichment. The map key is the collector's stable GPU
 /// identity; a missing entry means telemetry was not safely reconciled to that
@@ -31,7 +341,7 @@ pub struct RawPoll {
     pub mem_used_gb: f64,
     pub mem_total_gb: f64,
     pub mem_pct: f64,
-    pub gpu_updates: Vec<(String, String, Option<f64>)>, // (history_key, display_name, util%)
+    pub gpu_updates: Vec<crate::collector::GpuPollEntry>,
     /// Collection can succeed while one domain's formatted read fails.
     pub gpu_read_failed: bool,
     pub disk_read_failed: bool,
@@ -50,11 +360,17 @@ pub struct RawPoll {
     pub pdh_ok: bool,
     pub net_recv_kib_s: f64,
     pub net_sent_kib_s: f64,
+    pub self_cpu_pct: Option<f64>,
+    pub self_ram_mb: Option<f64>,
+    pub self_webview_cpu_pct: Option<f64>,
+    pub self_webview_ram_mb: Option<f64>,
 }
 
 // ── CollectorState ───────────────────────────────────────────────────────────
 // Owns all OS handles and sysinfo instances. Lives only on the background
 // thread. Never wrapped in a Mutex.
+
+pub const NVIDIA_IDLE_STANDBY_TICKS: u32 = 5;
 
 pub struct CollectorState {
     /// Starts as a default (empty) profile. `CollectorState::new()` no longer
@@ -82,8 +398,10 @@ pub struct CollectorState {
     /// its own init path and never reads this flag).
     #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
     pub nvapi_initialized: bool,
-    pub gpu_error_lock: OnceLock<()>,
+    pub gpu_unknown_vendor_lock: OnceLock<()>,
+    pub gpu_dxgi_error_lock: OnceLock<()>,
     pub cpu_temp_error_lock: OnceLock<()>,
+    pub self_overhead: SelfOverheadTracker,
     /// Exact DXGI physical captions/software keys, refreshed outside history locks.
     pub gpu_adapters: Option<crate::collector::GpuAdapterCatalog>,
     /// Bounded refresh time; enumeration is never performed on every poll.
@@ -91,16 +409,22 @@ pub struct CollectorState {
     /// 5-second TTL cache for the CPU temperature WMI query — temps change
     /// slowly, and the raw query is ~2x the collector's per-tick budget.
     pub cpu_temp_cache: Option<(Instant, Option<f64>)>,
-    #[cfg(feature = "nvml")]
-    pub nvml: Option<nvml_wrapper::Nvml>,
-    #[cfg(feature = "nvml")]
-    /// Enrichment is intentionally slower than GPU utilization polling: NVML
+    /// True when the discrete NVIDIA GPU is presumed parked in RTD3 `D3cold`
+    /// or returned `NvmlError::GpuLost`. Initialized `true` so startup never
+    /// wakes a sleeping dGPU.
+    pub nvidia_standby: bool,
+    pub nvidia_idle_streak: u32,
+    pub nvidia_expected_unavailable: bool,
+    pub nvidia_runtime_error: bool,
+    /// Enrichment is intentionally slower than GPU utilization polling: NVML/NVAPI
     /// driver calls add cost without improving the 250ms live scalar cadence.
     pub nvidia_last_enrichment: Instant,
     #[cfg(feature = "nvml")]
+    pub nvml: Option<nvml_wrapper::Nvml>,
+    #[cfg(feature = "nvml")]
     /// Retry a failed NVML initialization at a bounded cadence so a driver or
     /// hot-plug recovery can become visible without reinitializing per tick.
-    pub nvml_last_attempt: Instant,
+    pub nvml_last_attempt: Option<Instant>,
 }
 
 impl CollectorState {
@@ -115,15 +439,18 @@ impl CollectorState {
             disk_response_counter: None,
         });
 
-        // sysinfo init — unchanged
+        // Targeted sysinfo init — avoid refresh_all() process-table enumeration.
         let mut system = System::new_with_specifics(
             sysinfo::RefreshKind::nothing()
                 .with_cpu(sysinfo::CpuRefreshKind::everything())
                 .with_memory(sysinfo::MemoryRefreshKind::everything()),
         );
-        system.refresh_all();
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        let num_cpus = system.cpus().len().max(1);
+        let self_overhead = SelfOverheadTracker::new(num_cpus);
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-        system.refresh_all();
+        system.refresh_cpu_usage();
 
         let mut disks = Disks::new_with_refreshed_list();
         disks.refresh(false);
@@ -141,9 +468,6 @@ impl CollectorState {
             let status = unsafe { nvapi_sys::nvapi::NvAPI_Initialize() };
             status == nvapi_sys::status::NVAPI_OK
         };
-
-        #[cfg(feature = "nvml")]
-        let nvml = crate::collector::nvidia::init_nvml();
 
         // CPU identity comes from the System refreshed above and the disk list
         // from the Disks enumerated above — no second OS enumeration. The
@@ -164,40 +488,70 @@ impl CollectorState {
             network_last_refresh: Instant::now(),
             #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
             nvapi_initialized,
-            gpu_error_lock: OnceLock::new(),
+            gpu_unknown_vendor_lock: OnceLock::new(),
+            gpu_dxgi_error_lock: OnceLock::new(),
             cpu_temp_error_lock: OnceLock::new(),
+            self_overhead,
             gpu_adapters: None,
             gpu_adapters_last_refresh: Instant::now(),
             cpu_temp_cache: None,
-            #[cfg(feature = "nvml")]
-            nvml,
-            #[cfg(feature = "nvml")]
+            // Defer init_nvml() out of startup so a parked RTD3 dGPU is never woken on launch.
+            nvidia_standby: true,
+            nvidia_idle_streak: 0,
+            nvidia_expected_unavailable: false,
+            nvidia_runtime_error: false,
             // checked_sub: a host with <1s uptime cannot rewind Instant; due-now
             // vs due-in-1s is immaterial, a panic at startup is not.
             nvidia_last_enrichment: Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap_or_else(Instant::now),
             #[cfg(feature = "nvml")]
-            nvml_last_attempt: Instant::now(),
+            nvml: None,
+            #[cfg(feature = "nvml")]
+            nvml_last_attempt: None,
         }
     }
 
-    #[cfg(feature = "nvml")]
     pub fn nvidia_enrichment_due(&self) -> bool {
         self.nvidia_last_enrichment.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    #[cfg(feature = "nvml")]
     pub fn mark_nvidia_enrichment(&mut self) {
         self.nvidia_last_enrichment = Instant::now();
     }
 
     #[cfg(feature = "nvml")]
     pub fn retry_nvml_if_due(&mut self) {
+        use crate::collector::nvidia::{init_nvml, NvmlHealthStatus};
         const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-        if self.nvml.is_none() && self.nvml_last_attempt.elapsed() >= RETRY_INTERVAL {
-            self.nvml_last_attempt = Instant::now();
-            self.nvml = crate::collector::nvidia::init_nvml();
+        if self.nvidia_standby || self.nvml.is_some() {
+            return;
+        }
+        let due = self
+            .nvml_last_attempt
+            .is_none_or(|last| last.elapsed() >= RETRY_INTERVAL);
+        if !due {
+            return;
+        }
+        self.nvml_last_attempt = Some(Instant::now());
+        match init_nvml() {
+            Ok(nvml) => {
+                self.nvml = Some(nvml);
+                self.nvidia_expected_unavailable = false;
+                self.nvidia_runtime_error = false;
+            }
+            Err(NvmlHealthStatus::Standby) => {
+                self.nvidia_standby = true;
+                self.nvidia_runtime_error = false;
+            }
+            Err(NvmlHealthStatus::Unavailable) => {
+                self.nvidia_expected_unavailable = true;
+                self.nvidia_runtime_error = false;
+            }
+            Err(NvmlHealthStatus::UnexpectedError) => {
+                self.nvidia_runtime_error = true;
+            }
+            Err(NvmlHealthStatus::Ok) => {}
         }
     }
 }
@@ -228,6 +582,7 @@ pub struct HistoryStore {
     pub mem_used_gb: f64,
     pub mem_total_gb: f64,
     pub gpu_entries: Vec<(String, String, VecDeque<Option<f64>>)>,
+    pub gpu_vendors: HashMap<String, crate::hardware::GpuVendor>,
     pub gpu_latest: HashMap<String, f64>,
     pub nvidia_telemetry: HashMap<String, NvidiaTelemetry>,
     pub disk_active_histories: HashMap<String, VecDeque<Option<f64>>>,
@@ -249,6 +604,12 @@ pub struct HistoryStore {
     /// Copy of hardware profile for IPC; set by background thread once it has
     /// re-detected the profile (PDH GPUs + physical-disk list).
     pub profile: Option<HardwareProfile>,
+    pub degraded_sensors: Vec<String>,
+    pub unavailable_sensors: Vec<String>,
+    pub self_cpu_pct: Option<f64>,
+    pub self_ram_mb: Option<f64>,
+    pub self_webview_cpu_pct: Option<f64>,
+    pub self_webview_ram_mb: Option<f64>,
 }
 
 impl HistoryStore {
@@ -268,6 +629,7 @@ impl HistoryStore {
             mem_used_gb: 0.0,
             mem_total_gb: 0.0,
             gpu_entries: Vec::new(),
+            gpu_vendors: HashMap::new(),
             gpu_latest: HashMap::new(),
             nvidia_telemetry: HashMap::new(),
             disk_active_histories: HashMap::new(),
@@ -281,6 +643,12 @@ impl HistoryStore {
             net_sent_history: VecDeque::with_capacity(HISTORY_CAPACITY),
             timestamps: VecDeque::with_capacity(HISTORY_CAPACITY),
             profile: None,
+            degraded_sensors: Vec::new(),
+            unavailable_sensors: Vec::new(),
+            self_cpu_pct: None,
+            self_ram_mb: None,
+            self_webview_cpu_pct: None,
+            self_webview_ram_mb: None,
         }
     }
 
@@ -362,5 +730,65 @@ mod tests {
     fn test_history_store_cpu_name_falls_back_when_empty() {
         let store = HistoryStore::new("");
         assert_eq!(store.cpu_name, "CPU");
+    }
+
+    #[test]
+    fn test_find_descendant_webview_pids_walks_tree_and_ignores_unrelated() {
+        let entries = [
+            (100, 1, "monitorers.exe"),
+            (200, 100, "msedgewebview2.exe"),
+            (201, 200, "MSEdgeWebView2.exe"),
+            (202, 201, "conhost.exe"),
+            (300, 1, "msedgewebview2.exe"), // unrelated app's WebView2
+            (400, 100, "other.exe"),
+            (401, 400, "msedgewebview2.exe"), // grandchild via non-webview parent
+        ];
+        assert_eq!(
+            find_descendant_webview_pids(100, &entries),
+            vec![200, 201, 401]
+        );
+    }
+
+    #[test]
+    fn test_pid_cpu_delta_guards_first_observation_and_pid_reuse() {
+        let mut baselines = HashMap::new();
+        // First observation of a newly spawned WebView2 child yields 0 delta (no 100% spike).
+        assert_eq!(
+            compute_pid_cpu_delta(&mut baselines, 42, 1000, 50_000_000),
+            0
+        );
+        // Subsequent observation computes exact delta.
+        assert_eq!(
+            compute_pid_cpu_delta(&mut baselines, 42, 1000, 55_000_000),
+            5_000_000
+        );
+        // Different creation time (PID reuse) resets baseline and yields 0 delta.
+        assert_eq!(
+            compute_pid_cpu_delta(&mut baselines, 42, 2000, 90_000_000),
+            0
+        );
+        // 5_000_000 * 100ns = 0.5s over 1.0s (10_000_000 * 100ns) on 4 logical CPUs = 12.5%
+        let pct = cpu_pct_from_100ns(5_000_000, 10_000_000, 4);
+        assert!((pct - 12.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_cpu_pct_from_100ns_handles_zero_elapsed_clock_wrap_and_clamping() {
+        assert_eq!(cpu_pct_from_100ns(5_000_000, 0, 4), 0.0);
+        assert_eq!(cpu_pct_from_100ns(u64::MAX, 10_000, 1), 100.0);
+
+        let mut baselines = HashMap::new();
+        assert_eq!(compute_pid_cpu_delta(&mut baselines, 99, 1000, 50_000), 0);
+        // Clock wrap / backwards counter yields saturating 0 delta (never underflows)
+        assert_eq!(compute_pid_cpu_delta(&mut baselines, 99, 1000, 40_000), 0);
+    }
+
+    #[test]
+    fn test_collector_state_defers_nvml_and_starts_in_standby() {
+        let state = CollectorState::new();
+        assert!(state.nvidia_standby);
+        assert_eq!(state.nvidia_idle_streak, 0);
+        #[cfg(feature = "nvml")]
+        assert!(state.nvml.is_none());
     }
 }

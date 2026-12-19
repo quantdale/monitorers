@@ -1,10 +1,11 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use sys_monitor_tauri::collector::{
-    disk_display_name, physical_disk_list, query_disk_models_wmi, run_collector_loop, LoopOutcome,
+    disk_display_name, physical_disk_list, query_disk_info_ioctl, query_disk_models_wmi,
+    query_drive_letter_ioctl, run_collector_loop_with_options, LoopOptions, LoopOutcome,
     MetricsSnapshot, WmiBootstrap,
 };
 use sys_monitor_tauri::hardware::{
@@ -18,7 +19,10 @@ use sys_monitor_tauri::{
     SessionSignals,
 };
 use sysinfo::System;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_store::StoreExt;
 
 // ── MANAGED LIFECYCLE FLAGS ──────────────────────────────────────────────────
 
@@ -26,11 +30,8 @@ use tauri::{Emitter, Manager, RunEvent};
 ///
 /// Tauri resolves managed state by RUST TYPE: `manage()` returns `false` for a
 /// type that is already registered and every `State<'_, T>` resolves to that
-/// single first-registered value. Two independent flags therefore MUST be two
-/// distinct types — wrapping raw `Arc<AtomicBool>` values twice would silently
-/// alias them onto one instance (the defect this newtype pair exists to kill:
-/// a Retry click could resolve the shutdown flag and permanently stop
-/// collection).
+/// single first-registered value. Independent flags therefore MUST be distinct
+/// newtypes so they can never silently alias onto one instance.
 #[derive(Clone, Default)]
 struct StopFlag(Arc<AtomicBool>);
 
@@ -39,13 +40,67 @@ struct StopFlag(Arc<AtomicBool>);
 #[derive(Clone, Default)]
 struct RetryRequest(Arc<AtomicBool>);
 
+/// User-controlled pause flag for pausing/resuming telemetry streaming.
+#[derive(Clone, Default)]
+struct UserPaused(Arc<AtomicBool>);
+
+/// Controls whether closing the main window hides to the system tray instead of exiting.
+#[derive(Clone)]
+struct MinimizeToTray(Arc<AtomicBool>);
+
+impl Default for MinimizeToTray {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+/// Tracks whether the main window is currently visible and unminimized.
+#[derive(Clone)]
+struct WindowVisible(Arc<AtomicBool>);
+
+impl Default for WindowVisible {
+    fn default() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+}
+
+/// Marks an intentional application quit (tray Quit) so CloseRequested does not hide.
+#[derive(Clone, Default)]
+struct QuittingFlag(Arc<AtomicBool>);
+
+/// Live emission cadence in milliseconds (`250 | 1000 | 2000 | 5000`, default `250`).
+#[derive(Clone)]
+struct LiveCadenceMs(Arc<AtomicU64>);
+
+impl Default for LiveCadenceMs {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(250)))
+    }
+}
+
+/// Shared condition-variable wake signal for the collector loop.
+#[derive(Clone, Default)]
+struct CollectorWake(Arc<(StdMutex<()>, Condvar)>);
+
+/// Forces the next 1 Hz `on_tick` snapshot to emit immediately even under slow cadence (`> 1000ms`).
+#[derive(Clone, Default)]
+struct ForceNextEmit(Arc<AtomicBool>);
+
+/// Optional handle to the tray "Pause Stream" / "Resume Stream" menu item.
+#[derive(Clone, Default)]
+struct TrayPauseItem(Arc<StdMutex<Option<MenuItem<tauri::Wry>>>>);
+
+/// Holds the collector-supervisor JoinHandle for bounded join on RunEvent::Exit.
+#[derive(Default)]
+struct SupervisorThread(StdMutex<Option<std::thread::JoinHandle<()>>>);
+
 impl StopFlag {
     fn set(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.store(true, Ordering::Release);
     }
 
     fn load(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Acquire)
     }
 
     /// Plain-atomic handle for the supervision/session boundary (the
@@ -57,7 +112,7 @@ impl StopFlag {
 
 impl RetryRequest {
     fn store(&self, value: bool) {
-        self.0.store(value, Ordering::Relaxed);
+        self.0.store(value, Ordering::Release);
     }
 
     fn signal_arc(&self) -> Arc<AtomicBool> {
@@ -65,15 +120,143 @@ impl RetryRequest {
     }
 }
 
-/// Registers both lifecycle flags as DISTINCT managed types and fails loudly
-/// if either registration is refused — a silently dropped registration would
-/// leave the corresponding `State<'_, T>` unresolvable (panic at first use)
-/// or, worse, aliased to another value of the same type.
+impl UserPaused {
+    fn load(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn store(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    fn signal_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl MinimizeToTray {
+    fn load(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn store(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+}
+
+impl WindowVisible {
+    fn load(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn store(&self, value: bool) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    fn swap(&self, value: bool) -> bool {
+        self.0.swap(value, Ordering::AcqRel)
+    }
+
+    fn signal_arc(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl LiveCadenceMs {
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn store(&self, value: u64) {
+        self.0.store(value, Ordering::Release);
+    }
+
+    fn signal_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl CollectorWake {
+    fn notify(&self) {
+        let _guard = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        self.0 .1.notify_all();
+    }
+
+    fn signal_arc(&self) -> Arc<(StdMutex<()>, Condvar)> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl ForceNextEmit {
+    fn set(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+fn normalize_live_cadence(cadence_ms: u64) -> u64 {
+    match cadence_ms {
+        250 | 1000 | 2000 | 5000 => cadence_ms,
+        _ => 250,
+    }
+}
+
+impl QuittingFlag {
+    fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl TrayPauseItem {
+    fn new(item: Option<MenuItem<tauri::Wry>>) -> Self {
+        Self(Arc::new(StdMutex::new(item)))
+    }
+
+    fn set_paused_label(&self, paused: bool) {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = guard.as_ref() {
+            let label = if paused {
+                "Resume Stream"
+            } else {
+                "Pause Stream"
+            };
+            let _ = item.set_text(label);
+        }
+    }
+}
+
+impl SupervisorThread {
+    fn new(handle: std::thread::JoinHandle<()>) -> Self {
+        Self(StdMutex::new(Some(handle)))
+    }
+
+    fn take(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+struct LifecycleFlags {
+    stop: StopFlag,
+    retry: RetryRequest,
+    user_paused: UserPaused,
+}
+
+/// Registers all lifecycle flags as DISTINCT managed types and fails loudly
+/// if any registration is refused — a silently dropped registration would
+/// leave the corresponding `State<'_, T>` unresolvable or aliased.
 fn register_lifecycle_flags<M: tauri::Manager<R>, R: tauri::Runtime>(
     manager: &M,
-) -> (StopFlag, RetryRequest) {
+) -> LifecycleFlags {
     let stop = StopFlag::default();
     let retry = RetryRequest::default();
+    let user_paused = UserPaused::default();
     assert!(
         manager.manage(stop.clone()),
         "StopFlag managed-state registration was refused — lifecycle flags must be distinct managed types"
@@ -82,7 +265,39 @@ fn register_lifecycle_flags<M: tauri::Manager<R>, R: tauri::Runtime>(
         manager.manage(retry.clone()),
         "RetryRequest managed-state registration was refused — lifecycle flags must be distinct managed types"
     );
-    (stop, retry)
+    assert!(
+        manager.manage(user_paused.clone()),
+        "UserPaused managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    assert!(
+        manager.manage(MinimizeToTray::default()),
+        "MinimizeToTray managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    assert!(
+        manager.manage(WindowVisible::default()),
+        "WindowVisible managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    assert!(
+        manager.manage(QuittingFlag::default()),
+        "QuittingFlag managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    assert!(
+        manager.manage(LiveCadenceMs::default()),
+        "LiveCadenceMs managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    assert!(
+        manager.manage(CollectorWake::default()),
+        "CollectorWake managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    assert!(
+        manager.manage(ForceNextEmit::default()),
+        "ForceNextEmit managed-state registration was refused — lifecycle flags must be distinct managed types"
+    );
+    LifecycleFlags {
+        stop,
+        retry,
+        user_paused,
+    }
 }
 
 // ── TAURI COMMAND — INITIAL HISTORY LOAD ────────────────────────────────────
@@ -141,26 +356,96 @@ fn retry_collection(
     current.state
 }
 
-/// Simulation-only override: the app-data directory for the per-run settings
-/// store. Set by the user-simulation real-app driver (SYSMON_SIM_APP_DATA) so
-/// a packaged-app run never touches a developer's real settings.json. Returns
-/// None in normal operation (env unset) — production behavior is unchanged.
+#[derive(Clone, serde::Serialize)]
+struct MonitoringPausedPayload {
+    paused: bool,
+}
+
+fn apply_monitoring_paused<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    user_paused: &UserPaused,
+    paused: bool,
+) -> bool {
+    user_paused.store(paused);
+    if !paused {
+        if let Some(force) = app_handle.try_state::<ForceNextEmit>() {
+            force.set();
+        }
+    }
+    if let Some(wake) = app_handle.try_state::<CollectorWake>() {
+        wake.notify();
+    }
+    if let Some(tray_item) = app_handle.try_state::<TrayPauseItem>() {
+        tray_item.set_paused_label(paused);
+    }
+    let _ = app_handle.emit("monitoring-paused", MonitoringPausedPayload { paused });
+    paused
+}
+
+fn sync_window_visibility<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, visible: bool) {
+    if let Some(vis) = app_handle.try_state::<WindowVisible>() {
+        let prev = vis.swap(visible);
+        if !prev && visible {
+            if let Some(force) = app_handle.try_state::<ForceNextEmit>() {
+                force.set();
+            }
+        }
+        if prev != visible {
+            if let Some(wake) = app_handle.try_state::<CollectorWake>() {
+                wake.notify();
+            }
+        }
+        if !prev && visible {
+            let _ = app_handle.emit("window-restored", ());
+        }
+    }
+}
+
+fn restore_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    sync_window_visibility(app_handle, true);
+}
+
 #[tauri::command]
-fn sim_store_override() -> Result<Option<String>, String> {
-    let Some(raw) = std::env::var_os("SYSMON_SIM_APP_DATA") else {
-        return Ok(None);
-    };
-    let path = std::path::PathBuf::from(raw);
-    if !path.is_absolute() {
-        return Err("SYSMON_SIM_APP_DATA must be an absolute path".to_string());
-    }
-    if !path.is_dir() {
-        return Err(format!(
-            "simulation settings directory is not available: {}",
-            path.display()
-        ));
-    }
-    Ok(Some(path.to_string_lossy().into_owned()))
+fn set_monitoring_paused(
+    paused: bool,
+    user_paused: tauri::State<'_, UserPaused>,
+    app_handle: tauri::AppHandle,
+) -> bool {
+    apply_monitoring_paused(&app_handle, &user_paused, paused)
+}
+
+#[tauri::command]
+fn get_monitoring_paused(user_paused: tauri::State<'_, UserPaused>) -> bool {
+    user_paused.load()
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(enabled: bool, minimize_to_tray: tauri::State<'_, MinimizeToTray>) {
+    minimize_to_tray.store(enabled);
+}
+
+#[tauri::command]
+fn set_live_cadence(
+    cadence_ms: u64,
+    cadence: tauri::State<'_, LiveCadenceMs>,
+    wake: tauri::State<'_, CollectorWake>,
+    force_emit: tauri::State<'_, ForceNextEmit>,
+) -> u64 {
+    let normalized = normalize_live_cadence(cadence_ms);
+    cadence.store(normalized);
+    force_emit.set();
+    wake.notify();
+    normalized
+}
+
+#[tauri::command]
+fn get_live_cadence(cadence: tauri::State<'_, LiveCadenceMs>) -> u64 {
+    cadence.load()
 }
 
 fn emit_hardware_profile_ready(app_handle: &tauri::AppHandle, stopping: &AtomicBool) {
@@ -214,6 +499,7 @@ fn persist_collector_error(app_handle: &tauri::AppHandle, msg: &str) {
 struct TauriSessionRunner {
     app_handle: tauri::AppHandle,
     cadence_log: bool,
+    paused: Arc<AtomicBool>,
 }
 
 impl SessionRunner for TauriSessionRunner {
@@ -226,6 +512,7 @@ impl SessionRunner for TauriSessionRunner {
         let cadence_log = self.cadence_log;
         let first_emit = signals.first_emit;
         let stop_flag = signals.stop;
+        let paused_flag = Arc::clone(&self.paused);
 
         std::thread::Builder::new()
             .name("collector-session".to_string())
@@ -235,7 +522,13 @@ impl SessionRunner for TauriSessionRunner {
                 // a supervised Panicked outcome instead of a silently dead
                 // thread with no user-visible indication.
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_session_body(&app_handle, &stop_flag, &first_emit, cadence_log)
+                    run_session_body(
+                        &app_handle,
+                        &stop_flag,
+                        &paused_flag,
+                        &first_emit,
+                        cadence_log,
+                    )
                 })) {
                     Ok(outcome) => outcome,
                     Err(payload) => LoopOutcome::Panicked(
@@ -252,6 +545,7 @@ impl SessionRunner for TauriSessionRunner {
 fn run_session_body(
     app_handle: &tauri::AppHandle,
     stop_flag: &AtomicBool,
+    paused_flag: &AtomicBool,
     first_emit: &AtomicBool,
     cadence_log: bool,
 ) -> LoopOutcome {
@@ -262,38 +556,47 @@ fn run_session_body(
 
     // Build a useful degraded profile before WMI is available. Core
     // PDH/sysinfo collection must not wait behind WMI startup or retry sleeps.
+    // Establish the second PDH sample after CollectorState::new()'s CPU sleep
+    // so initial disk/GPU discovery reads valid rate counters.
+    let _ = sys_monitor_tauri::collector::collect_pdh(&collector_state);
     let physical = physical_disk_list(&collector_state.sysinfo_disks, &collector_state.pdh);
-    // Presentation helper shared with the WMI-enrichment path below. The
-    // pre-WMI call passes an EMPTY model map, so the resulting names are
-    // exactly the sysinfo names the startup path produced before this change —
-    // no enrichment is attempted while no WMI connection exists.
-    let no_models: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let ioctl_disk_info =
+        query_disk_info_ioctl(&collector_state.sysinfo_disks, &collector_state.pdh);
     let disk_infos: Option<Vec<DiskInfo>> = if physical.is_empty() {
         None
     } else {
-        // Borrowed, not consumed: `physical` is still needed by the WMI
-        // enrichment callback below for the per-disk drive indexes.
         Some(
             physical
                 .iter()
-                .map(|(disk_key, kind, sysinfo_name, drive_index)| DiskInfo {
-                    key: disk_key.clone(),
-                    name: disk_display_name(*drive_index, &no_models, sysinfo_name),
-                    // One shared mapping (`disk_kind_of`) rather than a second
-                    // copy of it here: the sidebar and the dashboard must not
-                    // be able to disagree about a disk's kind.
-                    kind: disk_kind_of(kind),
+                .map(|(disk_key, kind, sysinfo_name, _drive_index)| {
+                    let ioctl = ioctl_disk_info.get(disk_key);
+                    let name = ioctl
+                        .and_then(|(model, _)| model.as_deref())
+                        .filter(|model| !model.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| sysinfo_name.clone());
+                    let kind = ioctl
+                        .and_then(|(_, k)| k.clone())
+                        .unwrap_or_else(|| disk_kind_of(kind));
+                    DiskInfo {
+                        key: disk_key.clone(),
+                        name,
+                        kind,
+                    }
                 })
                 .collect(),
         )
     };
-    // Re-detect with PDH-derived GPUs, reusing the CPU identity the fresh
-    // CollectorState already resolved (no second CPU enumeration) and the
-    // physical-disk list resolved above.
+    // Re-detect with PDH-derived GPUs, reusing the CPU identity and DXGI
+    // adapter catalog so startup does not repeat DXGI enumeration.
     collector_state.profile = sys_monitor_tauri::hardware::detect_with_cpu(
         Some(&collector_state.pdh),
-        disk_infos.clone(),
+        disk_infos,
         &collector_state.cpu_identity,
+        Some((
+            &mut collector_state.gpu_adapters,
+            &mut collector_state.gpu_adapters_last_refresh,
+        )),
     );
     let profile = &collector_state.profile;
     println!(
@@ -325,52 +628,74 @@ fn run_session_body(
     registry.register(GpuSensorProvider);
 
     let store = app_handle.state::<SafeHistoryStore>();
+    let window_visible = app_handle.state::<WindowVisible>();
+    let live_cadence = app_handle.state::<LiveCadenceMs>();
+    let wake = app_handle.state::<CollectorWake>();
+    let force_emit = app_handle.state::<ForceNextEmit>();
     // Cadence records start at the first emitted tick, not at app/WMI/profile
     // bootstrap, so startup enrichment cannot make the wall-clock SLO appear late.
     let cadence_epoch = std::cell::Cell::new(None::<std::time::Instant>);
     let last_timing = std::cell::Cell::new(Default::default());
+    let full_tick_count = std::cell::Cell::new(0u64);
     let mut wmi_bootstrap = WmiBootstrap::new();
-    run_collector_loop(
+    let loop_options = LoopOptions {
+        window_visible: Some(window_visible.signal_arc()),
+        live_cadence_ms: Some(live_cadence.signal_arc()),
+        wake_signal: Some(wake.signal_arc()),
+    };
+    run_collector_loop_with_options(
         &mut collector_state,
         &mut wmi_bootstrap,
         &mut registry,
         &store,
         None, // production: loop until stopped
         Some(stop_flag),
+        Some(paused_flag),
+        loop_options,
         |timing| last_timing.set(timing),
         |state, wmi| {
-            // WMI enrichment becomes available independently of the core loop.
-            // The connection remains on this session MTA thread for all future
-            // polls.
-            //
-            // This is also where the previously-dead disk-model query finally
-            // gets called: `query_disk_models_wmi` turns Win32_DiskDrive
-            // physical indexes into human-readable models, so a disk whose
-            // sysinfo name is a raw device path (\\.\PhysicalDrive0) is shown
-            // as its real model. Presentation ONLY — `disk_key` still comes
-            // from the drive-letter join in `physical_disk_list`, so identity
-            // across dashboard/sidebar/history is untouched. An empty map (WMI
-            // query failed or returned nothing) simply falls back to the
-            // pre-WMI names, so no disk is ever dropped.
-            let disk_models = query_disk_models_wmi(Some(wmi));
-            let enriched_disk_infos: Option<Vec<DiskInfo>> = disk_infos.as_ref().map(|infos| {
-                infos
-                    .iter()
-                    .enumerate()
-                    .map(|(i, info)| {
-                        let drive_index = physical.get(i).and_then(|(_, _, _, di)| *di);
-                        DiskInfo {
-                            key: info.key.clone(),
-                            name: disk_display_name(drive_index, &disk_models, &info.name),
-                            kind: info.kind.clone(),
-                        }
-                    })
-                    .collect()
-            });
+            // Recompute physical_disk_list from the live disk list inside
+            // on_wmi_ready rather than capturing stale startup disks.
+            // Prefer synchronous non-admin IOCTL model + NVMe bus kind, using
+            // WMI Win32_DiskDrive only as secondary fallback.
+            let ioctl_info = query_disk_info_ioctl(&state.sysinfo_disks, &state.pdh);
+            let wmi_models = query_disk_models_wmi(Some(wmi));
+            let live_physical = physical_disk_list(&state.sysinfo_disks, &state.pdh);
+            let enriched_disk_infos: Option<Vec<DiskInfo>> = if live_physical.is_empty() {
+                None
+            } else {
+                Some(
+                    live_physical
+                        .into_iter()
+                        .map(|(disk_key, kind, sysinfo_name, drive_index)| {
+                            let ioctl = ioctl_info.get(&disk_key);
+                            let name = ioctl
+                                .and_then(|(model, _)| model.as_deref())
+                                .filter(|model| !model.trim().is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    disk_display_name(drive_index, &wmi_models, &sysinfo_name)
+                                });
+                            let kind = ioctl
+                                .and_then(|(_, k)| k.clone())
+                                .unwrap_or_else(|| disk_kind_of(&kind));
+                            DiskInfo {
+                                key: disk_key,
+                                name,
+                                kind,
+                            }
+                        })
+                        .collect(),
+                )
+            };
             state.profile = sys_monitor_tauri::hardware::detect_with_cpu(
                 Some(&state.pdh),
                 enriched_disk_infos,
                 &state.cpu_identity,
+                Some((
+                    &mut state.gpu_adapters,
+                    &mut state.gpu_adapters_last_refresh,
+                )),
             );
             let mut shared = store.lock().unwrap_or_else(|e| e.into_inner());
             shared.profile = Some(state.profile.clone());
@@ -379,20 +704,15 @@ fn run_session_body(
         },
         |snap| {
             // First successful emission marks the session healthy for the
-            // supervisor's lifecycle reporting.
+            // supervisor's lifecycle reporting — even when hidden/minimized.
             first_emit.store(true, Ordering::Relaxed);
 
-            // The collector's grace/prune logic has already determined the
-            // current stable device set in this snapshot. Keep the sidebar on
-            // that same set and notify the frontend only when metadata changes.
-            // Borrowed (not cloned) read of the current profile: this runs on
-            // EVERY emitted tick, so the steady state must not pay a full
-            // HardwareProfile deep clone just to conclude "nothing changed".
             let profile_changed = {
                 let mut shared = store.lock().unwrap_or_else(|e| e.into_inner());
                 match shared.profile.as_ref() {
                     Some(current) => {
-                        let next = reconcile_profile_with_snapshot(current, snap);
+                        let mut next = reconcile_profile_with_snapshot(current, snap);
+                        enrich_hotplugged_disks(&mut next);
                         if next != *current {
                             shared.profile = Some(next);
                             true
@@ -420,38 +740,56 @@ fn run_session_body(
                 );
                 eprintln!("{}", rec.to_json_line());
             }
-            if let Err(error) = app_handle.emit("metrics-update", snap) {
-                static METRICS_EMIT_ERROR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-                if !stop_flag.load(Ordering::Relaxed) {
-                    METRICS_EMIT_ERROR.get_or_init(|| {
-                        eprintln!("[Collector] metrics-update delivery failed: {error}");
-                    });
+            let visible = window_visible.load();
+            let cadence_due = if !snap.on_tick {
+                true
+            } else {
+                let idx = full_tick_count.get();
+                full_tick_count.set(idx.wrapping_add(1));
+                let cadence = live_cadence.load().max(1);
+                (visible && force_emit.take()) || (idx * 1000).is_multiple_of(cadence)
+            };
+            if visible && cadence_due {
+                if let Err(error) = app_handle.emit("metrics-update", snap) {
+                    static METRICS_EMIT_ERROR: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                    if !stop_flag.load(Ordering::Relaxed) {
+                        METRICS_EMIT_ERROR.get_or_init(|| {
+                            eprintln!("[Collector] metrics-update delivery failed: {error}");
+                        });
+                    }
                 }
             }
         },
-        |msg| {
-            // Legacy terminal-message channel: persisted + emitted so existing
-            // diagnostics keep working alongside the typed status contract.
-            persist_collector_error(app_handle, msg);
-            if let Err(error) = app_handle.emit("collector-error", msg) {
-                static COLLECTOR_ERROR_EMIT_ERROR: std::sync::OnceLock<()> =
-                    std::sync::OnceLock::new();
-                if !stop_flag.load(Ordering::Relaxed) {
-                    COLLECTOR_ERROR_EMIT_ERROR.get_or_init(|| {
-                        eprintln!("[Collector] collector-error delivery failed: {error}");
-                    });
-                }
-            }
+        |_msg| {
+            // Transient in-loop panics are handled by supervision; terminal
+            // persistence & "collector-error" emission happen ONLY when
+            // supervision transitions to Failed (or on supervisor panic).
         },
     )
+}
+
+fn enrich_hotplugged_disks(profile: &mut HardwareProfile) {
+    for disk in &mut profile.disks {
+        if disk.kind == DiskKind::Unknown && disk.name == disk.key {
+            for token in disk.key.split_whitespace() {
+                if let Some((model, kind)) = query_drive_letter_ioctl(token) {
+                    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+                        disk.name = m;
+                    }
+                    if let Some(k) = kind {
+                        disk.kind = k;
+                    }
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// Reconcile the sidebar profile with the stable identities currently present
 /// in the committed dashboard snapshot. This is intentionally metadata-only:
 /// all PDH/WMI/sysinfo work remains on the collector thread and outside the
-/// HistoryStore lock. Adapter/disk enrichment may later replace the conservative
-/// metadata for the same keys, but a hot-plugged device becomes visible (and a
-/// pruned device disappears) without waiting for an app restart.
+/// HistoryStore lock.
 fn reconcile_profile_with_snapshot(
     current: &HardwareProfile,
     snapshot: &MetricsSnapshot,
@@ -460,24 +798,25 @@ fn reconcile_profile_with_snapshot(
         .gpus
         .iter()
         .map(|gpu| {
-            let (classified_vendor, classified_kind) = classify_gpu(&gpu.name);
             let existing = current.gpus.iter().find(|entry| entry.key == gpu.key);
+            let vendor = match gpu.vendor.as_str() {
+                "nvidia" => sys_monitor_tauri::hardware::GpuVendor::Nvidia,
+                "amd" => sys_monitor_tauri::hardware::GpuVendor::Amd,
+                "intel" => sys_monitor_tauri::hardware::GpuVendor::Intel,
+                _ => existing
+                    .filter(|entry| entry.vendor != sys_monitor_tauri::hardware::GpuVendor::Unknown)
+                    .map(|entry| entry.vendor.clone())
+                    .unwrap_or(sys_monitor_tauri::hardware::GpuVendor::Unknown),
+            };
+            let kind = existing
+                .filter(|entry| entry.kind != sys_monitor_tauri::hardware::GpuKind::Unknown)
+                .map(|entry| entry.kind.clone())
+                .unwrap_or_else(|| classify_gpu(&gpu.name).1);
             GpuInfo {
                 key: gpu.key.clone(),
                 name: gpu.name.clone(),
-                vendor: existing
-                    .filter(|entry| entry.vendor != sys_monitor_tauri::hardware::GpuVendor::Unknown)
-                    .map(|entry| entry.vendor.clone())
-                    .unwrap_or(match gpu.vendor.as_str() {
-                        "nvidia" => sys_monitor_tauri::hardware::GpuVendor::Nvidia,
-                        "amd" => sys_monitor_tauri::hardware::GpuVendor::Amd,
-                        "intel" => sys_monitor_tauri::hardware::GpuVendor::Intel,
-                        _ => classified_vendor,
-                    }),
-                kind: existing
-                    .filter(|entry| entry.kind != sys_monitor_tauri::hardware::GpuKind::Unknown)
-                    .map(|entry| entry.kind.clone())
-                    .unwrap_or(classified_kind),
+                vendor,
+                kind,
             }
         })
         .collect();
@@ -512,15 +851,48 @@ fn reconcile_profile_with_snapshot(
 
 fn main() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            restore_main_window(app);
+        }))
         .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        .difference(tauri_plugin_window_state::StateFlags::VISIBLE),
+                )
+                .build(),
+        )
+        .on_window_event(|window, event| {
+            let app = window.app_handle();
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let quitting = app.try_state::<QuittingFlag>().is_some_and(|q| q.load());
+                    let minimize = app
+                        .try_state::<MinimizeToTray>()
+                        .is_some_and(|m| m.load());
+                    if !quitting && minimize {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        if let Some(vis) = app.try_state::<WindowVisible>() {
+                            vis.store(false);
+                        }
+                        if let Some(wake) = app.try_state::<CollectorWake>() {
+                            wake.notify();
+                        }
+                    }
+                }
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_) => {
+                    let visible = window.is_visible().unwrap_or(true)
+                        && !window.is_minimized().unwrap_or(false);
+                    sync_window_visibility(app, visible);
+                }
+                _ => {}
+            }
+        })
         .setup(|app| {
             // Startup fast path: only the CPU brand string is needed here, so
-            // build it from a CPU-only sysinfo refresh. A full CollectorState
-            // would additionally open the PDH query + counters, load the NVML
-            // DLL, enumerate disks/networks and pay sysinfo's
-            // MINIMUM_CPU_UPDATE_INTERVAL re-refresh — several hundred ms of
-            // duplicated OS work that the supervised session (which owns the
-            // real state) repeats properly moments later.
+            // build it from a CPU-only sysinfo refresh.
             let probe_system = System::new_with_specifics(
                 sysinfo::RefreshKind::nothing()
                     .with_cpu(sysinfo::CpuRefreshKind::everything()),
@@ -539,28 +911,90 @@ fn main() {
                 policy.max_attempts,
             )));
 
-            let (stop_flag, retry_request) = register_lifecycle_flags(app);
+            let flags = register_lifecycle_flags(app);
 
-            // Layer-2 dev tap (SYSMON_CADENCE_LOG=1): also stream one JSONL
-            // cadence record per emit to stderr so the assembled app's cadence
-            // (real webview + real shouldCommitHistory gating) can be verified
-            // with the same checker the headless probe uses. Optional
-            // corroboration, not required for PASS — see
-            // docs/cadence-verification.md (5.1).
+            // System tray setup
+            let open_item =
+                MenuItem::with_id(app, "open", "Open Monitorers", true, None::<&str>)?;
+            let pause_item =
+                MenuItem::with_id(app, "toggle_pause", "Pause Stream", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&open_item, &pause_item, &quit_item])?;
+            app.manage(TrayPauseItem::new(Some(pause_item)));
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("Monitorers")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => restore_main_window(app),
+                    "toggle_pause" => {
+                        if let Some(user_paused) = app.try_state::<UserPaused>() {
+                            let next = !user_paused.load();
+                            apply_monitoring_paused(app, &user_paused, next);
+                        }
+                    }
+                    "quit" => {
+                        if let Some(quitting) = app.try_state::<QuittingFlag>() {
+                            quitting.set();
+                        }
+                        if let Some(stop) = app.try_state::<StopFlag>() {
+                            stop.set();
+                        }
+                        if let Some(wake) = app.try_state::<CollectorWake>() {
+                            wake.notify();
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            let is_visible = window.is_visible().unwrap_or(false)
+                                && !window.is_minimized().unwrap_or(false);
+                            let is_focused = window.is_focused().unwrap_or(false);
+                            if is_visible && is_focused {
+                                let _ = window.hide();
+                                if let Some(vis) = app.try_state::<WindowVisible>() {
+                                    vis.store(false);
+                                }
+                                if let Some(wake) = app.try_state::<CollectorWake>() {
+                                    wake.notify();
+                                }
+                            } else {
+                                restore_main_window(app);
+                            }
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let tray = tray_builder.build(app)?;
+            app.manage(tray);
+
             let cadence_log = std::env::var("SYSMON_CADENCE_LOG").is_ok();
 
-            // Supervised lifecycle: owns exactly one live session, replaces
-            // panicked sessions within the bounded budget, reports every
-            // transition through the typed status contract.
-            let supervisor_handle = app.handle().clone();
-            std::thread::Builder::new()
+            let supervisor_app_handle = app.handle().clone();
+            let stop_flag = flags.stop;
+            let retry_request = flags.retry;
+            let paused_arc = flags.user_paused.signal_arc();
+            let supervisor_join = std::thread::Builder::new()
                 .name("collector-supervisor".to_string())
                 .spawn(move || {
                     let mut runner = TauriSessionRunner {
-                        app_handle: supervisor_handle.clone(),
+                        app_handle: supervisor_app_handle.clone(),
                         cadence_log,
+                        paused: paused_arc,
                     };
-                    let status_store = supervisor_handle.state::<SafeCollectorStatus>();
+                    let status_store = supervisor_app_handle.state::<SafeCollectorStatus>();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         supervise(
                             &mut runner,
@@ -572,8 +1006,29 @@ fn main() {
                                     let mut guard = lock_status(&status_store);
                                     *guard = status.clone();
                                 }
+                                if status.state == CollectorLifecycleState::Failed {
+                                    let reason = status
+                                        .reason
+                                        .as_deref()
+                                        .unwrap_or("metrics collection stopped — restart the app");
+                                    persist_collector_error(&supervisor_app_handle, reason);
+                                    if let Err(error) =
+                                        supervisor_app_handle.emit("collector-error", reason)
+                                    {
+                                        static COLLECTOR_ERROR_EMIT_ERROR: std::sync::OnceLock<
+                                            (),
+                                        > = std::sync::OnceLock::new();
+                                        if !stop_flag.load() {
+                                            COLLECTOR_ERROR_EMIT_ERROR.get_or_init(|| {
+                                                eprintln!(
+                                                    "[Collector] collector-error delivery failed: {error}"
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
                                 if let Err(error) =
-                                    supervisor_handle.emit("collector-status", status)
+                                    supervisor_app_handle.emit("collector-status", status)
                                 {
                                     static STATUS_EMIT_ERROR: std::sync::OnceLock<()> =
                                         std::sync::OnceLock::new();
@@ -592,16 +1047,17 @@ fn main() {
                     if result.is_err() {
                         eprintln!("[Supervisor] supervisor thread panicked");
                         persist_collector_error(
-                            &supervisor_handle,
+                            &supervisor_app_handle,
                             "metrics collection stopped — restart the app",
                         );
-                        let _ = supervisor_handle.emit(
+                        let _ = supervisor_app_handle.emit(
                             "collector-error",
                             "metrics collection stopped — restart the app",
                         );
                     }
                 })
                 .expect("spawning the supervisor thread must not fail");
+            app.manage(SupervisorThread::new(supervisor_join));
 
             Ok(())
         })
@@ -610,7 +1066,11 @@ fn main() {
             get_hardware_profile,
             get_collector_status,
             retry_collection,
-            sim_store_override
+            set_monitoring_paused,
+            get_monitoring_paused,
+            set_minimize_to_tray,
+            set_live_cadence,
+            get_live_cadence
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
@@ -619,11 +1079,30 @@ fn main() {
         });
 
     app.run(move |app_handle, event| {
-        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+        if matches!(event, RunEvent::Exit) {
+            // Flush any debounced settings.json updates before shutting down.
+            if let Some(store) = app_handle.get_store("settings.json") {
+                let _ = store.save();
+            }
             // Shutdown resolves ONLY the typed stop flag — it must never touch
-            // RetryRequest (see the StopFlag/RetryRequest type distinction).
+            // RetryRequest. Only set StopFlag & join on RunEvent::Exit (never on
+            // prevented close-to-tray).
             if let Some(stop) = app_handle.try_state::<StopFlag>() {
                 stop.set();
+            }
+            if let Some(wake) = app_handle.try_state::<CollectorWake>() {
+                wake.notify();
+            }
+            if let Some(supervisor) = app_handle.try_state::<SupervisorThread>() {
+                if let Some(handle) = supervisor.take() {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while !handle.is_finished() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                }
             }
         }
     });
@@ -685,6 +1164,12 @@ mod tests {
                 temp_c: None,
                 nvidia: None,
             }],
+            degraded_sensors: vec![],
+            unavailable_sensors: vec![],
+            self_cpu_pct: None,
+            self_ram_mb: None,
+            self_webview_cpu_pct: None,
+            self_webview_ram_mb: None,
         };
 
         let next = reconcile_profile_with_snapshot(&profile, &snapshot);
@@ -701,6 +1186,14 @@ mod tests {
         let enriched = reconcile_profile_with_snapshot(&degraded, &snapshot);
         assert_eq!(enriched.gpus[0].vendor, GpuVendor::Intel);
         assert_eq!(enriched.gpus[0].kind, GpuKind::Discrete);
+
+        // Stripped datacenter GPU name ("A100") must retain snapshot's DXGI-resolved Nvidia vendor.
+        let mut a100_snap = snapshot.clone();
+        a100_snap.gpus[0].key = "gpu-a100".to_string();
+        a100_snap.gpus[0].name = "A100".to_string();
+        a100_snap.gpus[0].vendor = "nvidia".to_string();
+        let a100_profile = reconcile_profile_with_snapshot(&profile, &a100_snap);
+        assert_eq!(a100_profile.gpus[0].vendor, GpuVendor::Nvidia);
     }
 
     // ── Retry/stop managed-state wiring (real Tauri seam) ──
@@ -713,15 +1206,17 @@ mod tests {
     // resolved the shutdown flag — a Retry click could stop collection forever.
 
     use super::{
-        lock_status, register_lifecycle_flags, retry_collection, supervise,
-        CollectorLifecycleState, CollectorStatus, RecoveryPolicy, RetryRequest,
-        SafeCollectorStatus, SessionRunner, SessionSignals, StopFlag,
+        apply_monitoring_paused, get_monitoring_paused, lock_status, register_lifecycle_flags,
+        retry_collection, set_minimize_to_tray, supervise, sync_window_visibility,
+        CollectorLifecycleState, CollectorStatus, MinimizeToTray, QuittingFlag, RecoveryPolicy,
+        RetryRequest, SafeCollectorStatus, SessionRunner, SessionSignals, StopFlag, UserPaused,
+        WindowVisible,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     type SharedLog<T> = Arc<StdMutex<Vec<T>>>;
     use std::time::{Duration, Instant};
-    use tauri::Manager as _;
+    use tauri::{Listener as _, Manager as _};
 
     fn failed_status(reason: &str) -> CollectorStatus {
         CollectorStatus {
@@ -738,7 +1233,8 @@ mod tests {
     #[test]
     fn retry_command_signals_only_the_retry_flag_from_failed() {
         let app = tauri::test::mock_app();
-        let (stop, _retry) = register_lifecycle_flags(&app);
+        let flags = register_lifecycle_flags(&app);
+        let stop = flags.stop;
         app.manage(StdMutex::new(failed_status("budget exhausted")));
 
         // The registered flags must be independent values: same-type aliasing
@@ -788,7 +1284,8 @@ mod tests {
     #[test]
     fn retry_outside_failed_is_coalesced_and_signals_nothing() {
         let app = tauri::test::mock_app();
-        let (stop, _retry) = register_lifecycle_flags(&app);
+        let flags = register_lifecycle_flags(&app);
+        let stop = flags.stop;
         let mut healthy = failed_status("x");
         healthy.state = CollectorLifecycleState::Healthy;
         healthy.attempt = 0;
@@ -898,7 +1395,9 @@ mod tests {
         let app = tauri::test::mock_app();
         // The supervisor thread consumes EXACTLY the instances registered as
         // managed state — the same seam production setup wires.
-        let (stop_flag, retry_request) = register_lifecycle_flags(&app);
+        let flags = register_lifecycle_flags(&app);
+        let stop_flag = flags.stop;
+        let retry_request = flags.retry;
         app.manage(StdMutex::new(CollectorStatus::initial(2)));
 
         // 3 failing sessions exhaust the 2-attempt budget → Failed.
@@ -1005,5 +1504,142 @@ mod tests {
             .expect("test supervisor thread must spawn")
             .join()
             .expect("supervisor thread must not panic");
+    }
+
+    #[test]
+    fn all_lifecycle_flags_are_distinct_managed_types() {
+        let app = tauri::test::mock_app();
+        let _flags = register_lifecycle_flags(&app);
+
+        assert!(!app.state::<StopFlag>().load());
+        assert!(!app.state::<UserPaused>().load());
+        assert!(app.state::<MinimizeToTray>().load());
+        assert!(app.state::<WindowVisible>().load());
+        assert!(!app.state::<QuittingFlag>().load());
+
+        app.state::<UserPaused>().store(true);
+        assert!(!app.state::<StopFlag>().load());
+        assert!(!app.state::<QuittingFlag>().load());
+
+        set_minimize_to_tray(false, app.state::<MinimizeToTray>());
+        assert!(!app.state::<MinimizeToTray>().load());
+        assert!(app.state::<WindowVisible>().load());
+
+        app.state::<QuittingFlag>().set();
+        assert!(app.state::<QuittingFlag>().load());
+        assert!(!app.state::<StopFlag>().load());
+    }
+
+    #[test]
+    fn set_monitoring_paused_updates_state_and_emits_event() {
+        let app = tauri::test::mock_app();
+        let _flags = register_lifecycle_flags(&app);
+        let events: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        app.listen("monitoring-paused", move |ev| {
+            events_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ev.payload().to_string());
+        });
+
+        assert!(!get_monitoring_paused(app.state::<UserPaused>()));
+        assert!(apply_monitoring_paused(
+            app.handle(),
+            &app.state::<UserPaused>(),
+            true
+        ));
+        assert!(get_monitoring_paused(app.state::<UserPaused>()));
+        assert!(!apply_monitoring_paused(
+            app.handle(),
+            &app.state::<UserPaused>(),
+            false
+        ));
+        assert!(!get_monitoring_paused(app.state::<UserPaused>()));
+        assert!(!app.state::<StopFlag>().load());
+
+        let recorded = events.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], r#"{"paused":true}"#);
+        assert_eq!(recorded[1], r#"{"paused":false}"#);
+    }
+
+    #[test]
+    fn window_visibility_transition_emits_window_restored_only_on_false_to_true() {
+        let app = tauri::test::mock_app();
+        let _flags = register_lifecycle_flags(&app);
+        let restore_count = Arc::new(AtomicUsize::new(0));
+        let restore_cb = Arc::clone(&restore_count);
+        app.listen("window-restored", move |_| {
+            restore_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // Initially true -> true: no event
+        sync_window_visibility(app.handle(), true);
+        assert_eq!(restore_count.load(Ordering::SeqCst), 0);
+
+        // true -> false: no event
+        sync_window_visibility(app.handle(), false);
+        assert!(!app.state::<WindowVisible>().load());
+        assert_eq!(restore_count.load(Ordering::SeqCst), 0);
+
+        // false -> true: emits once
+        sync_window_visibility(app.handle(), true);
+        assert!(app.state::<WindowVisible>().load());
+        assert_eq!(restore_count.load(Ordering::SeqCst), 1);
+
+        // true -> true again: no duplicate emit
+        sync_window_visibility(app.handle(), true);
+        assert_eq!(restore_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn live_cadence_command_validates_allowed_values_and_updates_state() {
+        use super::{
+            apply_monitoring_paused, get_live_cadence, set_live_cadence, sync_window_visibility,
+            CollectorWake, ForceNextEmit, LiveCadenceMs, UserPaused,
+        };
+
+        let app = tauri::test::mock_app();
+        let _flags = register_lifecycle_flags(&app);
+
+        assert_eq!(get_live_cadence(app.state::<LiveCadenceMs>()), 250);
+
+        for valid in [1000u64, 2000, 5000, 250] {
+            let confirmed = set_live_cadence(
+                valid,
+                app.state::<LiveCadenceMs>(),
+                app.state::<CollectorWake>(),
+                app.state::<ForceNextEmit>(),
+            );
+            assert_eq!(confirmed, valid);
+            assert_eq!(get_live_cadence(app.state::<LiveCadenceMs>()), valid);
+            assert!(app.state::<ForceNextEmit>().take());
+        }
+
+        // Invalid values must safely clamp/fallback to 250 ms.
+        for invalid in [0u64, 100, 500, 9999] {
+            let confirmed = set_live_cadence(
+                invalid,
+                app.state::<LiveCadenceMs>(),
+                app.state::<CollectorWake>(),
+                app.state::<ForceNextEmit>(),
+            );
+            assert_eq!(confirmed, 250);
+            assert_eq!(get_live_cadence(app.state::<LiveCadenceMs>()), 250);
+            assert!(app.state::<ForceNextEmit>().take());
+        }
+
+        // Resuming from pause arms ForceNextEmit; pausing does not.
+        apply_monitoring_paused(app.handle(), &app.state::<UserPaused>(), true);
+        assert!(!app.state::<ForceNextEmit>().take());
+        apply_monitoring_paused(app.handle(), &app.state::<UserPaused>(), false);
+        assert!(app.state::<ForceNextEmit>().take());
+
+        // Restoring visibility arms ForceNextEmit; hiding does not.
+        sync_window_visibility(app.handle(), false);
+        assert!(!app.state::<ForceNextEmit>().take());
+        sync_window_visibility(app.handle(), true);
+        assert!(app.state::<ForceNextEmit>().take());
     }
 }

@@ -40,7 +40,7 @@ function localHHMM(ms: number): string {
 
 describe('buildNetworkScaleCaption', () => {
   it('names both peaks so an auto-scaled network chart has a readable scale', () => {
-    expect(buildNetworkScaleCaption(148, 1200)).toBe('Peak down 148 KB/s, peak up 1.2 MB/s');
+    expect(buildNetworkScaleCaption(148, 1229)).toBe('Peak down 148 KiB/s, peak up 1.2 MiB/s');
   });
 });
 

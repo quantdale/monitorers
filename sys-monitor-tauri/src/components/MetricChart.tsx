@@ -59,7 +59,7 @@ export const MetricChart = memo(function MetricChart({ data, yDomain, color, sec
         role="img"
         aria-label={label}
         tabIndex={-1}
-        margin={showTimeAxis ? { top: 2, right: 0, bottom: TIME_AXIS_BOTTOM_MARGIN, left: 0 } : { top: 2, right: 4, bottom: 2, left: 0 }}
+        margin={showTimeAxis ? { top: 2, right: 10, bottom: TIME_AXIS_BOTTOM_MARGIN, left: 10 } : { top: 2, right: 4, bottom: 2, left: 0 }}
       >
         <defs>
           <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">

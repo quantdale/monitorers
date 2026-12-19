@@ -6,7 +6,7 @@
   "mainBinaryName": "sys-monitor-tauri",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://127.0.0.1:5180",
+    "devUrl": "http://127.0.0.1:1420",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
   },
@@ -19,7 +19,8 @@
         "minWidth": 400,
         "minHeight": 300,
         "resizable": true,
-        "decorations": true
+        "decorations": true,
+        "additionalBrowserArgs": "--js-flags=--max-old-space-size=256 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
       }
     ],
     "security": {

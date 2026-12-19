@@ -5,10 +5,11 @@ import { textFaint } from '../design/tokens';
 
 interface Props {
   id: string;
+  label?: string;
   children: (dragHandle: React.ReactNode) => React.ReactNode;
 }
 
-export function SortableSidebarCard({ id, children }: Props) {
+export function SortableSidebarCard({ id, label, children }: Props) {
   const {
     attributes,
     listeners,
@@ -24,13 +25,15 @@ export function SortableSidebarCard({ id, children }: Props) {
     opacity: isDragging ? 0.5 : 1,
   };
 
+  const dragLabel = label ? `Reorder ${label} card` : 'Drag to reorder';
+
   const dragHandle = (
     <button
       type="button"
       className="sidebar-drag-handle"
       {...attributes}
       {...listeners}
-      aria-label="Drag to reorder"
+      aria-label={dragLabel}
       style={{
         padding: '0 2px',
         cursor: 'grab',
@@ -43,7 +46,7 @@ export function SortableSidebarCard({ id, children }: Props) {
         borderRadius: 6,
         transition: 'color 160ms ease',
       }}
-      title="Drag to reorder"
+      title={dragLabel}
     >
       <GripVertical size={14} aria-hidden="true" />
     </button>

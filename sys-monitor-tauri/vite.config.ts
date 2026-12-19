@@ -34,7 +34,7 @@ export default defineConfig(async () => ({
   clearScreen: false,
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
-    port: 5180,
+    port: 1420,
     host: "127.0.0.1",
     strictPort: true,
     watch: {

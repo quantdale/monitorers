@@ -98,7 +98,7 @@ async function readChartsForView(
   await page.goto('/');
   await waitForFirstMetrics(page);
   await expect(page.locator('svg.recharts-surface').first()).toBeAttached();
-  await page.getByRole('combobox').selectOption(windowSecs);
+  await page.getByRole('combobox', { name: 'History time range' }).selectOption(windowSecs);
   await freezeRing(page);
   await page.getByRole('button', { name: view }).click();
   // The chart body is a lazy chunk and ResponsiveContainer re-measures after

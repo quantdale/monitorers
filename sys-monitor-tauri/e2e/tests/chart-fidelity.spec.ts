@@ -18,7 +18,7 @@ test.describe('chart fidelity', () => {
     const span60 = await chartTimeSpanMs(page, 'cpu');
     expect(span60).toBeGreaterThan(50_000);
 
-    await page.getByRole('combobox').selectOption('30');
+    await page.getByRole('combobox', { name: 'History time range' }).selectOption('30');
     await expect.poll(() => chartTimeSpanMs(page, 'cpu')).toBeLessThan(span60);
 
     const span30 = await chartTimeSpanMs(page, 'cpu');
@@ -45,13 +45,13 @@ test.describe('chart fidelity', () => {
     // Freeze the ring: no further commits while the two windows are compared.
     await page.evaluate(() => window.__SIM__?.backend.stop());
 
-    await page.getByRole('combobox').selectOption('30');
+    await page.getByRole('combobox', { name: 'History time range' }).selectOption('30');
     await expect.poll(() => chartPointCount(page, 'cpu')).toBeGreaterThan(0);
     const narrowSpan = await chartTimeSpanMs(page, 'cpu');
     const narrowStart = await chartStartTimestamp(page, 'cpu');
     const narrowLatest = await chartLatestTimestamp(page, 'cpu');
 
-    await page.getByRole('combobox').selectOption('60');
+    await page.getByRole('combobox', { name: 'History time range' }).selectOption('60');
     await expect
       .poll(() => chartTimeSpanMs(page, 'cpu'), { timeout: 10_000 })
       .toBeGreaterThanOrEqual(narrowSpan);
@@ -77,12 +77,12 @@ test.describe('chart fidelity', () => {
     // sample must be comparable across the two window widths.
     await page.evaluate(() => window.__SIM__?.backend.stop());
 
-    await page.getByRole('combobox').selectOption('60');
+    await page.getByRole('combobox', { name: 'History time range' }).selectOption('60');
     await expect.poll(() => chartPointCount(page, 'cpu')).toBeGreaterThan(0);
     const wideSpan = await chartTimeSpanMs(page, 'cpu');
     const wideLatest = await chartLatestTimestamp(page, 'cpu');
 
-    await page.getByRole('combobox').selectOption('30');
+    await page.getByRole('combobox', { name: 'History time range' }).selectOption('30');
     await expect.poll(() => chartTimeSpanMs(page, 'cpu')).toBeLessThanOrEqual(wideSpan);
 
     const narrowSpan = await chartTimeSpanMs(page, 'cpu');

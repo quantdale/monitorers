@@ -41,11 +41,10 @@ pub struct GpuInfo {
     pub kind: GpuKind,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum DiskKind {
     Ssd,
     Hdd,
-    #[allow(dead_code)] // Reserved for M5 (NVMe via DeviceIoControl)
     Nvme,
     Unknown,
 }
@@ -218,25 +217,37 @@ pub fn classify_gpu(name: &str) -> (GpuVendor, GpuKind) {
 }
 
 /// Reuses existing GPU enumeration from collector::gpu (PDH + DXGI). No new PDH queries.
-fn detect_gpus(pdh: Option<&PdhHandles>) -> Vec<GpuInfo> {
+fn detect_gpus(
+    pdh: Option<&PdhHandles>,
+    gpu_cache: Option<(
+        &mut Option<crate::collector::GpuAdapterCatalog>,
+        &mut std::time::Instant,
+    )>,
+) -> Vec<GpuInfo> {
     let Some(pdh_ref) = pdh else { return vec![] };
-    let lock = OnceLock::new();
-    // One-time startup metadata, separate from the steady-state cache.
-    let mut adapters = None;
-    let mut last_build = std::time::Instant::now();
-    let entries =
-        crate::collector::query_gpu_utilization_pdh(pdh_ref, &lock, &mut adapters, &mut last_build);
+    let unknown_lock = OnceLock::new();
+    let dxgi_lock = OnceLock::new();
+    let mut fallback_adapters = None;
+    let mut fallback_last_build = std::time::Instant::now();
+    let (adapters, last_build) = match gpu_cache {
+        Some((adapters, last_build)) => (adapters, last_build),
+        None => (&mut fallback_adapters, &mut fallback_last_build),
+    };
+    let entries = crate::collector::query_gpu_utilization_pdh(
+        pdh_ref,
+        &unknown_lock,
+        &dxgi_lock,
+        adapters,
+        last_build,
+    );
     entries
         .unwrap_or_default()
         .into_iter()
-        .map(|(key, display_name, _util)| {
-            let (vendor, kind) = classify_gpu(&display_name);
-            GpuInfo {
-                key,
-                name: display_name,
-                vendor,
-                kind,
-            }
+        .map(|entry| GpuInfo {
+            key: entry.key,
+            name: entry.display_name,
+            vendor: entry.vendor,
+            kind: entry.kind,
         })
         .collect()
 }
@@ -290,6 +301,10 @@ pub fn detect_with_cpu(
     pdh: Option<&PdhHandles>,
     disks_override: Option<Vec<DiskInfo>>,
     cpu: &CpuIdentity,
+    gpu_cache: Option<(
+        &mut Option<crate::collector::GpuAdapterCatalog>,
+        &mut std::time::Instant,
+    )>,
 ) -> HardwareProfile {
     // `disks_override` is None only when the caller detected no physical disks
     // at all (e.g. PDH returned nothing yet). Fall back to a direct sysinfo
@@ -300,7 +315,7 @@ pub fn detect_with_cpu(
     HardwareProfile {
         cpu_vendor: cpu.vendor.clone(),
         cpu_name: cpu.name.clone(),
-        gpus: detect_gpus(pdh),
+        gpus: detect_gpus(pdh, gpu_cache),
         disks,
     }
 }
@@ -335,7 +350,7 @@ mod tests {
 
     #[test]
     fn test_hardware_profile_cpu_identity_round_trips() {
-        let profile = detect_with_cpu(None, None, &CpuIdentity::from_brand("AMD Ryzen 9"));
+        let profile = detect_with_cpu(None, None, &CpuIdentity::from_brand("AMD Ryzen 9"), None);
         assert_eq!(
             profile.cpu_identity(),
             CpuIdentity::from_brand("AMD Ryzen 9")

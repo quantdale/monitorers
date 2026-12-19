@@ -1,40 +1,14 @@
 {
   "name": "monitorers",
   "version": "1.0.0",
-  "description": "",
   "private": true,
   "scripts": {
-    "test": "npm --prefix sys-monitor-tauri test",
+    "dev": "npm --prefix sys-monitor-tauri run tauri -- dev",
+    "dev:ui": "npm --prefix sys-monitor-tauri run dev",
     "build": "npm --prefix sys-monitor-tauri run build",
-    "typecheck": "npm --prefix sys-monitor-tauri run typecheck",
-    "e2e": "npm --prefix sys-monitor-tauri run e2e",
-    "sim": "npm --prefix sys-monitor-tauri run sim",
-    "sim:typecheck": "npm --prefix sys-monitor-tauri run sim:typecheck",
-    "audit": "npm audit --audit-level=high && npm --prefix sys-monitor-tauri audit --audit-level=high",
-    "verify:version": "npm --prefix sys-monitor-tauri run verify:version",
-    "verify:frontend": "npm --prefix sys-monitor-tauri run verify:frontend",
-    "verify:rust": "npm --prefix sys-monitor-tauri run verify:rust",
-    "verify:e2e": "npm --prefix sys-monitor-tauri run verify:e2e",
-    "verify:sim": "npm --prefix sys-monitor-tauri run verify:sim",
-    "verify:tauri": "npm --prefix sys-monitor-tauri run verify:tauri",
-    "verify": "npm --prefix sys-monitor-tauri run verify",
-    "verify:fast": "npm --prefix sys-monitor-tauri run verify:fast",
-    "verify:full": "npm --prefix sys-monitor-tauri run verify:full",
-    "prepare": "husky"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/quantdale/monitorers.git"
-  },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "type": "commonjs",
-  "bugs": {
-    "url": "https://github.com/quantdale/monitorers/issues"
-  },
-  "homepage": "https://github.com/quantdale/monitorers#readme",
-  "devDependencies": {
-    "husky": "^9.1.7"
+    "check": "npm --prefix sys-monitor-tauri run check",
+    "start:local": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start-local.ps1",
+    "install:local": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start-local.ps1 -Install -Shortcut",
+    "install:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start-local.ps1 -Install -Shortcut -DesktopShortcut"
   }
 }

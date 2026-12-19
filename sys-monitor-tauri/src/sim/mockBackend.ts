@@ -44,9 +44,10 @@ export type GpuVendor = 'nvidia' | 'intel' | 'amd' | 'unknown';
 
 export interface SimDiskSpec {
   key: string;
-  read_mb_s?: number;
-  write_mb_s?: number;
-  avg_response_ms?: number;
+  active?: MetricValue;
+  read_mb_s?: MetricValue;
+  write_mb_s?: MetricValue;
+  avg_response_ms?: MetricValue;
 }
 
 export interface SimGpuSpec {
@@ -54,6 +55,8 @@ export interface SimGpuSpec {
   key?: string;
   name: string;
   vendor?: GpuVendor;
+  util?: MetricValue;
+  temp_c?: number | null;
   nvidia?: NvidiaTelemetry;
 }
 
@@ -69,7 +72,11 @@ export type SimFault =
   | { kind: 'gpu-add'; name: string; vendor?: GpuVendor; key?: string; nvidia?: NvidiaTelemetry }
   | { kind: 'schema-version'; version: number }
   /** Hold all live values for `ticks` further emissions. */
-  | { kind: 'freeze'; ticks: number };
+  | { kind: 'freeze'; ticks: number }
+  /** Override reported degraded sensor tags (e.g. ['gpu_pdh', 'nvml']). */
+  | { kind: 'degraded-sensors'; sensors: string[] }
+  /** Override reported expected-unavailable sensor tags (e.g. ['cpu_temp', 'nvidia_standby']). */
+  | { kind: 'unavailable-sensors'; sensors: string[] };
 
 export type SimTimelineEvent = SimFault & { at: number };
 
@@ -93,6 +100,20 @@ export interface SimScenario {
   corrupt_settings?: boolean;
   /** Ordered timeline of faults, keyed by tick number (0-based). */
   timeline?: SimTimelineEvent[];
+  /** Initial degraded sensor diagnostic tags. */
+  degraded_sensors?: string[];
+  /** Initial expected-unavailable sensor note tags. */
+  unavailable_sensors?: string[];
+  /** Initial CPU temperature override (or null). */
+  cpu_temp_c?: number | null;
+  /** Initial self CPU usage percentage override. */
+  self_cpu_pct?: number | null;
+  /** Initial self RAM usage (MB) override. */
+  self_ram_mb?: number | null;
+  /** Initial WebView2 child CPU usage percentage override. */
+  self_webview_cpu_pct?: number | null;
+  /** Initial WebView2 child RAM usage (MB) override. */
+  self_webview_ram_mb?: number | null;
 }
 
 /**
@@ -216,12 +237,12 @@ function nvidiaStatsFor(gpu: SimGpuSpec, index: number): NvidiaTelemetry | null 
   if (gpu.vendor !== 'nvidia') return null;
   const id = hashKey(gpuKey(gpu, index));
   return {
-    temp_c: gpu.nvidia?.temp_c ?? (id % 20) + 50,
-    power_w: gpu.nvidia?.power_w ?? (id % 80) + 40,
-    mem_used_mb: gpu.nvidia?.mem_used_mb ?? 2048,
-    mem_total_mb: gpu.nvidia?.mem_total_mb ?? 6144,
-    fan_speed_pct: gpu.nvidia?.fan_speed_pct ?? 35,
-    clock_mhz: gpu.nvidia?.clock_mhz ?? 2100,
+    temp_c: gpu.nvidia?.temp_c !== undefined ? gpu.nvidia.temp_c : (id % 20) + 50,
+    power_w: gpu.nvidia?.power_w !== undefined ? gpu.nvidia.power_w : (id % 80) + 40,
+    mem_used_mb: gpu.nvidia?.mem_used_mb !== undefined ? gpu.nvidia.mem_used_mb : 2048,
+    mem_total_mb: gpu.nvidia?.mem_total_mb !== undefined ? gpu.nvidia.mem_total_mb : 6144,
+    fan_speed_pct: gpu.nvidia?.fan_speed_pct !== undefined ? gpu.nvidia.fan_speed_pct : 35,
+    clock_mhz: gpu.nvidia?.clock_mhz !== undefined ? gpu.nvidia.clock_mhz : 2100,
   };
 }
 
@@ -232,7 +253,7 @@ function nvidiaStatsFor(gpu: SimGpuSpec, index: number): NvidiaTelemetry | null 
  * production `SCHEMA_VERSION` in `collector/snapshot.rs` is the third value and
  * must always match; the equality is pinned by `src/sim/mockBackend.test.ts`.
  */
-const MOCK_SCHEMA_VERSION = 7;
+const MOCK_SCHEMA_VERSION = 9;
 
 /**
  * Production ring capacity. `MAX_HISTORY` lives in `useMetrics.ts`, which this
@@ -306,6 +327,7 @@ export class MockBackend {
   private snapListeners = new Set<(snap: MetricsSnapshot) => void>();
   private errorListeners = new Set<(message: string) => void>();
   private statusListeners = new Set<(status: CollectorStatus) => void>();
+  private pausedListeners = new Set<(paused: boolean) => void>();
   /** Supervised-lifecycle mirror for journey realism (browser mode only). */
   private lifecycle: CollectorStatus = {
     schema_version: LIFECYCLE_SCHEMA_VERSION,
@@ -337,6 +359,17 @@ export class MockBackend {
   private corruptSettings: boolean;
   private freezeRemaining = 0;
   private halted = false;
+  private paused = false;
+  private minimizeToTray = true;
+  private liveCadenceMs: 250 | 1000 | 2000 | 5000 = 250;
+  private emittedFullTicks = 0;
+  private degradedSensors: string[];
+  private unavailableSensors: string[];
+  private cpuTempC: number | null;
+  private selfCpuPct: number | null;
+  private selfRamMb: number | null;
+  private selfWebviewCpuPct: number | null;
+  private selfWebviewRamMb: number | null;
   private lastSnapshot: MetricsSnapshot | null = null;
   /**
    * Epoch-ms origin for the mock's SINGLE clock. Mirrors the real backend's
@@ -373,6 +406,12 @@ export class MockBackend {
         nvidia: NvidiaTelemetry | null;
       }
     >;
+    degraded_sensors: string[];
+    unavailable_sensors: string[];
+    self_cpu_pct: number | null;
+    self_ram_mb: number | null;
+    self_webview_cpu_pct: number | null;
+    self_webview_ram_mb: number | null;
   } = {
     timestamps: [],
     cpu: [],
@@ -383,6 +422,12 @@ export class MockBackend {
     net_sent: [],
     disks: new Map(),
     gpus: new Map(),
+    degraded_sensors: [],
+    unavailable_sensors: [],
+    self_cpu_pct: null,
+    self_ram_mb: null,
+    self_webview_cpu_pct: null,
+    self_webview_ram_mb: null,
   };
   private pendingTimeline: SimTimelineEvent[];
   private firedTimeline = 0;
@@ -401,6 +446,15 @@ export class MockBackend {
     this.speed = this.scenario.speed ?? 1;
     this.historyFault = this.scenario.history_fault ?? null;
     this.corruptSettings = this.scenario.corrupt_settings ?? false;
+    this.degradedSensors = [...new Set(this.scenario.degraded_sensors ?? [])].sort();
+    this.unavailableSensors = [...new Set(this.scenario.unavailable_sensors ?? [])].sort();
+    this.cpuTempC = this.scenario.cpu_temp_c === undefined ? 52 : this.scenario.cpu_temp_c;
+    this.selfCpuPct = this.scenario.self_cpu_pct === undefined ? 0.4 : this.scenario.self_cpu_pct;
+    this.selfRamMb = this.scenario.self_ram_mb === undefined ? 48 : this.scenario.self_ram_mb;
+    this.selfWebviewCpuPct =
+      this.scenario.self_webview_cpu_pct === undefined ? null : this.scenario.self_webview_cpu_pct;
+    this.selfWebviewRamMb =
+      this.scenario.self_webview_ram_mb === undefined ? null : this.scenario.self_webview_ram_mb;
     this.pendingTimeline = [...(this.scenario.timeline ?? [])].sort((a, b) => a.at - b.at);
   }
 
@@ -416,11 +470,55 @@ export class MockBackend {
     return this.freezeRemaining > 0;
   }
 
+  get isPaused(): boolean {
+    return this.paused;
+  }
+
+  get isMinimizeToTray(): boolean {
+    return this.minimizeToTray;
+  }
+
+  setPaused(paused: boolean): boolean {
+    const next = Boolean(paused);
+    if (this.paused === next) return this.paused;
+    this.paused = next;
+    if (!next) {
+      this.emittedFullTicks = 0;
+    }
+    for (const listener of this.pausedListeners) {
+      listener(next);
+    }
+    return next;
+  }
+
+  setMinimizeToTray(enabled: boolean): void {
+    this.minimizeToTray = Boolean(enabled);
+  }
+
+  setLiveCadence(ms: number): number {
+    this.liveCadenceMs = ms === 250 || ms === 1000 || ms === 2000 || ms === 5000 ? ms : 250;
+    this.emittedFullTicks = 0;
+    return this.liveCadenceMs;
+  }
+
+  getLiveCadence(): number {
+    return this.liveCadenceMs;
+  }
+
+  onPausedChange(listener: (paused: boolean) => void): void {
+    this.pausedListeners.add(listener);
+  }
+
+  offPausedChange(listener: (paused: boolean) => void): void {
+    this.pausedListeners.delete(listener);
+  }
+
   /** Starts the emission loop as a NEW generation. Idempotent; halted backends stay halted. */
   start(): void {
     if (this.halted || this.timer !== null) return;
     this.runToken += 1;
     this.generation += 1;
+    this.emittedFullTicks = 0;
     this.awaitingFirstEmit = true;
     this.emitStatus({
       schema_version: LIFECYCLE_SCHEMA_VERSION,
@@ -681,6 +779,12 @@ export class MockBackend {
       case 'freeze':
         this.freezeRemaining = Math.max(this.freezeRemaining, fault.ticks);
         break;
+      case 'degraded-sensors':
+        this.degradedSensors = [...new Set(fault.sensors)].sort();
+        break;
+      case 'unavailable-sensors':
+        this.unavailableSensors = [...new Set(fault.sensors)].sort();
+        break;
     }
   }
 
@@ -726,13 +830,14 @@ export class MockBackend {
       this.stop();
       return;
     }
+    if (this.paused) return;
     this.tick += 1;
     this.applyTimeline(this.tick);
     // A timeline fault may have stopped/halted the loop mid-tick; emitting a
     // frame afterwards would fake data flowing through a dead session.
     if (this.halted || this.timer === null) return;
-    this.emitSnapshot();
-    if (this.awaitingFirstEmit) {
+    const emitted = this.emitSnapshot();
+    if (emitted && this.awaitingFirstEmit) {
       // First successful snapshot of this generation → Healthy. A replacement
       // that never emits never becomes healthy (timer-scheduled != Healthy).
       this.awaitingFirstEmit = false;
@@ -757,17 +862,28 @@ export class MockBackend {
     }
   }
 
-  private emitSnapshot(): void {
+  private emitSnapshot(): boolean {
     const snap = this.composeSnapshot();
     this.lastSnapshot = snap;
     // Advance the history ring ONLY on history-committing emissions
     // (`on_tick`, the same 1-of-4 cadence the real backend commits at), so the
-    // mock's 4:1 emission ratio keeps producing a 1 Hz history exactly as
-    // production does.
+    // mock's 4:1 emission ratio keeps producing a 1 Hz history even when
+    // `liveCadenceMs` slows live UI emissions.
     if (snap.on_tick) this.appendToRing(this.snapshotToHistorySample(snap));
+    let shouldEmit: boolean;
+    if (this.liveCadenceMs === 250) {
+      shouldEmit = true;
+    } else if (snap.on_tick) {
+      shouldEmit = (this.emittedFullTicks * 1000) % this.liveCadenceMs === 0;
+      this.emittedFullTicks += 1;
+    } else {
+      shouldEmit = false;
+    }
+    if (!shouldEmit) return false;
     for (const listener of this.snapListeners) {
       listener(snap);
     }
+    return true;
   }
 
   /** Project one full-tick snapshot into a single-sample HistoryPayload. */
@@ -796,6 +912,12 @@ export class MockBackend {
         temp_c: g.temp_c ?? null,
         nvidia: g.nvidia ?? null,
       })),
+      degraded_sensors: [...snap.degraded_sensors],
+      unavailable_sensors: [...snap.unavailable_sensors],
+      self_cpu_pct: snap.self_cpu_pct,
+      self_ram_mb: snap.self_ram_mb,
+      self_webview_cpu_pct: snap.self_webview_cpu_pct,
+      self_webview_ram_mb: snap.self_webview_ram_mb,
     };
   }
 
@@ -829,10 +951,10 @@ export class MockBackend {
       const wave = diskWave(d.key);
       return {
         key: d.key,
-        active: clampUtilization(sinAt(wave, t)),
-        read_mb_s: d.read_mb_s ?? wave.base + 4,
-        write_mb_s: d.write_mb_s ?? (wave.base + 4) / 2,
-        avg_response_ms: d.avg_response_ms ?? (wave.base % 40) / 10 + 0.5,
+        active: d.active !== undefined ? d.active : clampUtilization(sinAt(wave, t)),
+        read_mb_s: d.read_mb_s !== undefined ? d.read_mb_s : wave.base + 4,
+        write_mb_s: d.write_mb_s !== undefined ? d.write_mb_s : (wave.base + 4) / 2,
+        avg_response_ms: d.avg_response_ms !== undefined ? d.avg_response_ms : (wave.base % 40) / 10 + 0.5,
       };
     });
 
@@ -842,8 +964,8 @@ export class MockBackend {
         key: gpuKey(g, index),
         name: g.name,
         vendor: g.vendor ?? ('unknown' as GpuVendor),
-        util: clampUtilization(sinAt(wave, t)),
-        temp_c: (hashKey(g.name) % 25) + 40,
+        util: g.util !== undefined ? g.util : clampUtilization(sinAt(wave, t)),
+        temp_c: g.temp_c !== undefined ? g.temp_c : (hashKey(g.name) % 25) + 40,
         nvidia: nvidiaStatsFor(g, index),
       };
     });
@@ -854,7 +976,7 @@ export class MockBackend {
       timestamp_ms: timestamp,
       cpu,
       cpu_name: 'CPU',
-      cpu_temp_c: 52,
+      cpu_temp_c: this.cpuTempC,
       mem,
       mem_used_gb: 6 + 2 * Math.sin(t * 0.1),
       mem_total_gb: 16,
@@ -862,6 +984,12 @@ export class MockBackend {
       net_recv_kib_s: Math.max(0, sinAt({ base: 100, amp: 200, periodFactor: 0.4, phase: 2.5 }, t)),
       net_sent_kib_s: Math.max(0, sinAt({ base: 50, amp: 150, periodFactor: 0.4, phase: 3 }, t)),
       gpus,
+      degraded_sensors: [...this.degradedSensors],
+      unavailable_sensors: [...this.unavailableSensors],
+      self_cpu_pct: this.selfCpuPct,
+      self_ram_mb: this.selfRamMb,
+      self_webview_cpu_pct: this.selfWebviewCpuPct,
+      self_webview_ram_mb: this.selfWebviewRamMb,
     };
   }
 
@@ -902,6 +1030,12 @@ export class MockBackend {
       h.net_sent.push(sample.net_sent[i]);
       h.cpu_name = sample.cpu_name;
       h.cpu_temp_c = sample.cpu_temp_c ?? null;
+      h.degraded_sensors = [...sample.degraded_sensors];
+      h.unavailable_sensors = [...sample.unavailable_sensors];
+      h.self_cpu_pct = sample.self_cpu_pct;
+      h.self_ram_mb = sample.self_ram_mb;
+      h.self_webview_cpu_pct = sample.self_webview_cpu_pct;
+      h.self_webview_ram_mb = sample.self_webview_ram_mb;
 
       for (const disk of sample.disks) {
         let entry = h.disks.get(disk.key);
@@ -1021,9 +1155,9 @@ export class MockBackend {
         return {
           key,
           values: entry ? align(entry.values) : new Array(timestamps.length).fill(null),
-          read_mb_s: entry ? entry.read_mb_s : spec.read_mb_s ?? null,
-          write_mb_s: entry ? entry.write_mb_s : spec.write_mb_s ?? null,
-          avg_response_ms: entry ? entry.avg_response_ms : spec.avg_response_ms ?? null,
+          read_mb_s: entry ? entry.read_mb_s : spec.read_mb_s !== undefined ? spec.read_mb_s : null,
+          write_mb_s: entry ? entry.write_mb_s : spec.write_mb_s !== undefined ? spec.write_mb_s : null,
+          avg_response_ms: entry ? entry.avg_response_ms : spec.avg_response_ms !== undefined ? spec.avg_response_ms : null,
         };
       }),
       net_recv: pick(h.net_recv),
@@ -1036,10 +1170,16 @@ export class MockBackend {
           name: entry?.name ?? spec.name,
           vendor: entry?.vendor ?? spec.vendor ?? 'unknown',
           values: entry ? align(entry.values) : new Array(timestamps.length).fill(null),
-          temp_c: entry?.temp_c ?? null,
-          nvidia: entry?.nvidia ?? spec.nvidia ?? null,
+          temp_c: entry ? entry.temp_c : spec.temp_c !== undefined ? spec.temp_c : null,
+          nvidia: entry ? entry.nvidia : nvidiaStatsFor(spec, index),
         };
       }),
+      degraded_sensors: [...this.degradedSensors],
+      unavailable_sensors: [...this.unavailableSensors],
+      self_cpu_pct: this.selfCpuPct,
+      self_ram_mb: this.selfRamMb,
+      self_webview_cpu_pct: this.selfWebviewCpuPct,
+      self_webview_ram_mb: this.selfWebviewRamMb,
     };
   }
 
@@ -1073,16 +1213,18 @@ export class MockBackend {
       timestamps,
       cpu,
       cpu_name: 'CPU',
-      cpu_temp_c: 52,
+      cpu_temp_c: this.cpuTempC,
       mem,
       disks: this.disks.map((d) => {
         const wave = diskWave(d.key);
         return {
           key: d.key,
-          values: Array.from({ length: n }, (_, i) => clampUtilization(sinAt(wave, i * dt))),
-          read_mb_s: d.read_mb_s ?? wave.base + 4,
-          write_mb_s: d.write_mb_s ?? (wave.base + 4) / 2,
-          avg_response_ms: d.avg_response_ms ?? (wave.base % 40) / 10 + 0.5,
+          values: Array.from({ length: n }, (_, i) =>
+            d.active !== undefined ? d.active : clampUtilization(sinAt(wave, i * dt)),
+          ),
+          read_mb_s: d.read_mb_s !== undefined ? d.read_mb_s : wave.base + 4,
+          write_mb_s: d.write_mb_s !== undefined ? d.write_mb_s : (wave.base + 4) / 2,
+          avg_response_ms: d.avg_response_ms !== undefined ? d.avg_response_ms : (wave.base % 40) / 10 + 0.5,
         };
       }),
       net_recv: netRecv,
@@ -1093,11 +1235,19 @@ export class MockBackend {
           key: gpuKey(g, index),
           name: g.name,
           vendor: g.vendor ?? 'unknown',
-          values: Array.from({ length: n }, (_, i) => clampUtilization(sinAt(wave, i * dt))),
-          temp_c: (hashKey(g.name) % 25) + 40,
+          values: Array.from({ length: n }, (_, i) =>
+            g.util !== undefined ? g.util : clampUtilization(sinAt(wave, i * dt)),
+          ),
+          temp_c: g.temp_c !== undefined ? g.temp_c : (hashKey(g.name) % 25) + 40,
           nvidia: nvidiaStatsFor(g, index),
         };
       }),
+      degraded_sensors: [...this.degradedSensors],
+      unavailable_sensors: [...this.unavailableSensors],
+      self_cpu_pct: this.selfCpuPct,
+      self_ram_mb: this.selfRamMb,
+      self_webview_cpu_pct: this.selfWebviewCpuPct,
+      self_webview_ram_mb: this.selfWebviewRamMb,
     };
   }
 
@@ -1231,9 +1381,4 @@ export function getSimBackend(): MockBackend {
 
 export function getSimHandle(): SimHandle | null {
   return typeof window !== 'undefined' && window.__SIM__ ? window.__SIM__ : null;
-}
-
-/** True when the current page participates in a sim run (`?__sim_run=`). */
-export function isSimRunActive(): boolean {
-  return detectSimRunId() !== null;
 }

@@ -73,6 +73,8 @@ describe('useSettings (non-Tauri)', () => {
       sidebarCardOrder: null,
       viewMode: 'default',
       windowSecs: 60,
+      liveCadenceMs: 250,
+      minimizeToTray: true,
     });
 
     unmount();
@@ -183,13 +185,35 @@ describe('persisted settings migration', () => {
       hiddenCardIds: ['ok'],
       viewMode: 'bad',
       windowSecs: NaN,
+      liveCadenceMs: 123,
+      minimizeToTray: 'nope',
     })).toEqual({
       cardOrder: null,
       hiddenCardIds: ['ok'],
       sidebarCardOrder: null,
       viewMode: 'default',
       windowSecs: 60,
+      liveCadenceMs: 250,
+      minimizeToTray: true,
     });
+  });
+
+  it('accepts 900s (15m) windowSecs and valid liveCadenceMs values', () => {
+    expect(migratePersistedSettings({
+      settingsVersion: SETTINGS_VERSION,
+      windowSecs: 900,
+      liveCadenceMs: 2000,
+    })).toMatchObject({
+      windowSecs: 900,
+      liveCadenceMs: 2000,
+    });
+  });
+
+  it('preserves explicit false for minimizeToTray', () => {
+    expect(migratePersistedSettings({
+      settingsVersion: SETTINGS_VERSION,
+      minimizeToTray: false,
+    }).minimizeToTray).toBe(false);
   });
 });
 

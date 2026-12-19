@@ -18,6 +18,7 @@ type StatusAnswer = { status: CollectorStatus } | { error: Error } | 'defer' | '
 let collectorStatusAnswer: StatusAnswer = 'unset';
 let collectorStatusRequests: Array<{ resolve: (s: CollectorStatus) => void; reject: (e: Error) => void }> = [];
 let collectorStatusInvokeCount = 0;
+let monitoringPausedAnswer = false;
 const historyRequests: Array<{ resolve: (payload: HistoryPayload) => void; reject: (error: Error) => void }> = [];
 
 vi.mock('@tauri-apps/api/event', () => ({
@@ -41,6 +42,12 @@ function emptyHistoryPayload(): HistoryPayload {
     net_recv: [],
     net_sent: [],
     gpus: [],
+    degraded_sensors: [],
+    unavailable_sensors: [],
+    self_cpu_pct: null,
+    self_ram_mb: null,
+    self_webview_cpu_pct: null,
+    self_webview_ram_mb: null,
   };
 }
 
@@ -48,11 +55,18 @@ let historyInvokeError: Error | null = null;
 let historySchemaVersion: number | null = null;
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn((command: string) => {
+  invoke: vi.fn((command: string, args?: { paused?: boolean }) => {
     if (command === 'retry_collection') {
       retryInvocations += 1;
       if (retryResult !== null) return Promise.resolve(retryResult);
       return Promise.resolve('failed');
+    }
+    if (command === 'get_monitoring_paused') {
+      return Promise.resolve(monitoringPausedAnswer);
+    }
+    if (command === 'set_monitoring_paused') {
+      monitoringPausedAnswer = Boolean(args?.paused);
+      return Promise.resolve(monitoringPausedAnswer);
     }
     if (command === 'get_collector_status') {
       collectorStatusInvokeCount += 1;
@@ -110,6 +124,12 @@ function baseSnapshot(onTick: boolean): MetricsSnapshot {
     net_recv_kib_s: 0,
     net_sent_kib_s: 0,
     gpus: [],
+    degraded_sensors: [],
+    unavailable_sensors: [],
+    self_cpu_pct: null,
+    self_ram_mb: null,
+    self_webview_cpu_pct: null,
+    self_webview_ram_mb: null,
   };
 }
 
@@ -136,26 +156,28 @@ interface RenderResult {
   result: () => SlicedHistory;
   historyLoadError: () => string | null;
   lifecycle: () => CollectorStatus | null;
+  paused: () => boolean;
+  setPaused: (paused: boolean) => Promise<boolean>;
   retryMetrics: () => Promise<CollectorStatus['state'] | null>;
   reloadConnection: () => void;
   connectionPending: () => boolean;
   unmount: () => void;
-  rerender: (windowSecs: number) => void;
+  rerender: (windowSecs: number, enabled?: boolean) => void;
 }
 
-function renderUseMetrics(windowSecs: number, strictMode = false): RenderResult {
+function renderUseMetrics(windowSecs: number, strictMode = false, enabled = true): RenderResult {
   let hookValue: ReturnType<typeof useMetrics> | undefined;
   const container = document.createElement('div');
   let root: Root;
 
-  function TestComponent({ w }: { w: number }) {
-    hookValue = useMetrics(w);
+  function TestComponent({ w, en }: { w: number; en: boolean }) {
+    hookValue = useMetrics(w, en);
     return null;
   }
 
   act(() => {
     root = createRoot(container);
-    const component = React.createElement(TestComponent, { w: windowSecs });
+    const component = React.createElement(TestComponent, { w: windowSecs, en: enabled });
     root.render(strictMode ? React.createElement(React.StrictMode, null, component) : component);
   });
 
@@ -166,11 +188,13 @@ function renderUseMetrics(windowSecs: number, strictMode = false): RenderResult 
     },
     historyLoadError: () => hookValue?.historyLoadError ?? null,
     lifecycle: () => hookValue?.lifecycle ?? null,
+    paused: () => hookValue?.paused ?? false,
+    setPaused: (next: boolean) => (hookValue ? hookValue.setPaused(next) : Promise.resolve(false)),
     retryMetrics: () => (hookValue ? hookValue.retryMetrics() : Promise.resolve(null)),
     reloadConnection: () => hookValue?.reloadConnection(),
     connectionPending: () => hookValue?.connectionPending ?? false,
     unmount: () => act(() => root.unmount()),
-    rerender: (w: number) => act(() => root.render(React.createElement(TestComponent, { w }))),
+    rerender: (w: number, en = true) => act(() => root.render(React.createElement(TestComponent, { w, en }))),
   };
 }
 
@@ -188,6 +212,7 @@ function freshIpcMock(): void {
   collectorStatusAnswer = 'unset';
   collectorStatusRequests = [];
   collectorStatusInvokeCount = 0;
+  monitoringPausedAnswer = false;
 }
 
 describe('useMetrics (Tauri event wiring)', () => {
@@ -330,7 +355,7 @@ describe('useMetrics (Tauri event wiring)', () => {
   // --- 5.2 (updated for supervision): collectorError survives unrelated live
   // events and clears only on actual recovery proof (a healthy status) ---
 
-  it('collectorError stays set across metrics-update events and clears when a healthy status arrives', async () => {
+  it('collectorError stays set across metrics-update events and clears on recovering, starting, and healthy statuses', async () => {
     const { result, unmount } = renderUseMetrics(60);
     await act(async () => {
       await Promise.resolve();
@@ -343,24 +368,35 @@ describe('useMetrics (Tauri event wiring)', () => {
     });
     expect(result().collectorError).toBe('metrics collection stopped — restart the app');
 
-    // Further live snapshots must not clear it — only recovery proof does.
+    // Further live snapshots and terminal failed status must not clear it.
     act(() => {
       emit('metrics-update', baseSnapshot(true));
-    });
-    act(() => {
       emit('metrics-update', baseSnapshot(false));
+      emit('collector-status', status('failed', { generation: 1, attempt: 3, reason: 'exhausted' }));
     });
     expect(result().collectorError).toBe('metrics collection stopped — restart the app');
 
-    // A recovering status alone must not clear it either...
+    // Recovering clears stale error so the UI transitions cleanly to recovery.
     act(() => {
       emit('collector-status', status('recovering', { generation: 2, attempt: 1, reason: 'tick panicked' }));
     });
-    expect(result().collectorError).toBe('metrics collection stopped — restart the app');
+    expect(result().collectorError).toBeNull();
     expect(result().collectorState).toBe('recovering');
 
-    // ...but a healthy status is actual recovery proof.
+    // Starting also clears any lingering collectorError.
     act(() => {
+      emit('collector-error', 'transient startup warning');
+    });
+    expect(result().collectorError).toBe('transient startup warning');
+    act(() => {
+      emit('collector-status', status('starting', { generation: 3 }));
+    });
+    expect(result().collectorError).toBeNull();
+    expect(result().collectorState).toBe('starting');
+
+    // Healthy status clears collectorError as well.
+    act(() => {
+      emit('collector-error', 'stale error');
       emit('collector-status', status('healthy', { generation: 3 }));
     });
     expect(result().collectorError).toBeNull();
@@ -667,7 +703,7 @@ describe('useMetrics in-place connection recovery', () => {
     expect(hook.result().cpu).toEqual([42]);
     expect(hook.connectionPending()).toBe(true);
     await flush();
-    expect(vi.mocked(listen)).toHaveBeenCalledTimes(6);
+    expect(vi.mocked(listen)).toHaveBeenCalledTimes(10);
     expect(historyRequests).toHaveLength(1);
     expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('get_history', { windowSecs: 300 });
     expect(hook.historyLoadError()).toBe('history unavailable');
@@ -725,7 +761,7 @@ describe('useMetrics in-place connection recovery', () => {
     expect(hook.result().collectorError).toBeNull();
     expect(hook.lifecycle()?.state).toBe('healthy');
     hook.unmount();
-    expect(listeners.size).toBe(3); // removal is asynchronous
+    expect(listeners.size).toBe(5); // removal is asynchronous
     await flush();
     expect(listeners.size).toBe(0);
   });
@@ -1033,5 +1069,249 @@ describe('useMetrics lifecycle bootstrap', () => {
 
     warnSpy.mockRestore();
     unmount();
+  });
+});
+
+describe('useMetrics M3 render diet, pause/resume & visibility suspension', () => {
+  beforeEach(freshIpcMock);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  async function flush(times = 6): Promise<void> {
+    await act(async () => {
+      for (let i = 0; i < times; i += 1) await Promise.resolve();
+    });
+  }
+
+  it('gates only get_history on enabled while still registering listeners and bootstrapping status', async () => {
+    collectorStatusAnswer = { status: status('healthy') };
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockClear();
+
+    const hook = renderUseMetrics(300, false, false);
+    await flush();
+
+    expect(listeners.has('metrics-update')).toBe(true);
+    expect(listeners.has('monitoring-paused')).toBe(true);
+    expect(listeners.has('window-restored')).toBe(true);
+    expect(hook.lifecycle()?.state).toBe('healthy');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'get_history')).toHaveLength(0);
+
+    hook.rerender(300, true);
+    await flush();
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'get_history')).toEqual([
+      ['get_history', { windowSecs: 300 }],
+    ]);
+    hook.unmount();
+  });
+
+  it('propagates schema v9 degraded_sensors, unavailable_sensors, and self-overhead fields', async () => {
+    const hook = renderUseMetrics(60);
+    await flush();
+    act(() => {
+      emit('metrics-update', {
+        ...baseSnapshot(true),
+        degraded_sensors: ['gpu_pdh', 'nvml'],
+        unavailable_sensors: ['cpu_temp', 'nvidia_standby'],
+        self_cpu_pct: 0.4,
+        self_ram_mb: 48.2,
+        self_webview_cpu_pct: 0.15,
+        self_webview_ram_mb: 32.0,
+      });
+    });
+    expect(hook.result().degradedSensors).toEqual(['gpu_pdh', 'nvml']);
+    expect(hook.result().unavailableSensors).toEqual(['cpu_temp', 'nvidia_standby']);
+    expect(hook.result().selfCpuPct).toBe(0.4);
+    expect(hook.result().selfRamMb).toBe(48.2);
+    expect(hook.result().selfWebviewCpuPct).toBe(0.15);
+    expect(hook.result().selfWebviewRamMb).toBe(32.0);
+    hook.unmount();
+  });
+
+  it('keeps parent render count zero on off-tick 250ms updates when subscribeScalars is false while updating LiveScalarStore', async () => {
+    let parentRenders = 0;
+    let latestStore: ReturnType<typeof useMetrics>['scalarStore'];
+    const container = document.createElement('div');
+    let root: Root;
+
+    function ParentComponent() {
+      parentRenders += 1;
+      const res = useMetrics(60, true, false);
+      latestStore = res.scalarStore;
+      return null;
+    }
+
+    act(() => {
+      root = createRoot(container);
+      root.render(React.createElement(ParentComponent));
+    });
+    try {
+      await flush();
+      await flush();
+      act(() => emit('metrics-update', { ...baseSnapshot(true), cpu: 15, unavailable_sensors: ['cpu_temp'] }));
+      const rendersAfterFirstTick = parentRenders;
+      const firstStatus = latestStore!.getStatusScalars();
+
+      // Off-tick 250ms updates must NOT re-render the parent component, while
+      // updating scalarStore and keeping array references stable when unchanged.
+      act(() => {
+        emit('metrics-update', { ...baseSnapshot(false), cpu: 77, mem_used_gb: 9, unavailable_sensors: ['cpu_temp'] });
+        emit('metrics-update', { ...baseSnapshot(false), cpu: 88, mem_used_gb: 10, unavailable_sensors: ['cpu_temp'] });
+      });
+      expect(parentRenders).toBe(rendersAfterFirstTick);
+      expect(latestStore!.getLatestCpu()).toBe(88);
+      expect(latestStore!.getMemGb()).toEqual({ used: 10, total: 16 });
+      expect(latestStore!.getStatusScalars().unavailableSensors).toBe(firstStatus.unavailableSensors);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it('bails out setMemGb when mem_used_gb and mem_total_gb are unchanged on identical scalar ticks', async () => {
+    const hook = renderUseMetrics(60);
+    await flush();
+    act(() => emit('metrics-update', baseSnapshot(true)));
+    const first = hook.result();
+
+    act(() => emit('metrics-update', baseSnapshot(false)));
+    expect(hook.result()).toBe(first);
+    hook.unmount();
+  });
+
+  it('freezes chart/card updates while paused and re-hydrates on resume', async () => {
+    deferredHistory = true;
+    const invokeMock = vi.mocked(invoke);
+    const hook = renderUseMetrics(60);
+    await flush();
+    await act(async () => {
+      historyRequests[0].resolve({
+        ...emptyHistoryPayload(),
+        timestamps: [1_000],
+        cpu: [15],
+        mem: [40],
+        net_recv: [1],
+        net_sent: [1],
+      });
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      await hook.setPaused(true);
+    });
+    expect(hook.paused()).toBe(true);
+    expect(invokeMock).toHaveBeenCalledWith('set_monitoring_paused', { paused: true });
+
+    // Incoming snapshot while paused must not mutate React state.
+    act(() => emit('metrics-update', { ...baseSnapshot(true), cpu: 99 }));
+    expect(hook.result().cpu).toEqual([15]);
+    expect(hook.result().latestCpu).toBe(15);
+
+    // Resuming triggers get_history re-hydration.
+    const countBeforeResume = historyRequests.length;
+    await act(async () => {
+      await hook.setPaused(false);
+    });
+    expect(hook.paused()).toBe(false);
+    expect(historyRequests.length).toBe(countBeforeResume + 1);
+    await act(async () => {
+      historyRequests[historyRequests.length - 1].resolve({
+        ...emptyHistoryPayload(),
+        timestamps: [1_000, 2_000],
+        cpu: [15, 22],
+        mem: [40, 42],
+        net_recv: [1, 2],
+        net_sent: [1, 2],
+      });
+      await Promise.resolve();
+    });
+    expect(hook.result().cpu).toEqual([15, 22]);
+    expect(hook.result().latestCpu).toBe(22);
+    hook.unmount();
+  });
+
+  it('suspends snapshot updates while hidden, rehydrates on visible/window-restored, and resets stale scalars when replay is empty', async () => {
+    deferredHistory = true;
+    let visState: DocumentVisibilityState = 'visible';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visState);
+
+    const hook = renderUseMetrics(60);
+    await flush();
+    await act(async () => {
+      historyRequests[0].resolve({
+        ...emptyHistoryPayload(),
+        timestamps: [1_000],
+        cpu: [10],
+        mem: [20],
+        net_recv: [0],
+        net_sent: [0],
+        gpus: [{ key: 'gpu0', name: 'GPU', vendor: 'nvidia', values: [30], temp_c: 50, nvidia: null }],
+      });
+      await Promise.resolve();
+    });
+
+    // Live 250ms scalar tick pushes latestCpu/latestGpu overrides.
+    act(() => {
+      emit('metrics-update', {
+        ...baseSnapshot(false),
+        cpu: 88,
+        gpus: [{ key: 'gpu0', name: 'GPU', vendor: 'nvidia', util: 77 }],
+      });
+    });
+    expect(hook.result().latestCpu).toBe(88);
+    expect(hook.result().gpus[0].latest).toBe(77);
+
+    // Hide document: snapshots are suspended.
+    visState = 'hidden';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      emit('metrics-update', { ...baseSnapshot(true), cpu: 99 });
+    });
+    expect(hook.result().cpu).toEqual([10]);
+    expect(hook.result().latestCpu).toBe(88);
+
+    // Become visible again: re-hydrates and resets stale scalar overrides.
+    const countBeforeShow = historyRequests.length;
+    visState = 'visible';
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(historyRequests.length).toBe(countBeforeShow + 1);
+    await act(async () => {
+      historyRequests[historyRequests.length - 1].resolve({
+        ...emptyHistoryPayload(),
+        timestamps: [1_000, 5_000],
+        cpu: [10, 12],
+        mem: [20, 22],
+        net_recv: [0, 0],
+        net_sent: [0, 0],
+        gpus: [{ key: 'gpu0', name: 'GPU', vendor: 'nvidia', values: [30, 14], temp_c: 50, nvidia: null }],
+      });
+      await Promise.resolve();
+    });
+    expect(hook.result().latestCpu).toBe(12);
+    expect(hook.result().gpus[0].latest).toBe(14);
+
+    // window-restored triggers re-hydration when not paused...
+    const countBeforeRestore = historyRequests.length;
+    act(() => emit('window-restored', undefined));
+    expect(historyRequests.length).toBe(countBeforeRestore + 1);
+    await act(async () => {
+      historyRequests[historyRequests.length - 1].resolve(emptyHistoryPayload());
+      await Promise.resolve();
+    });
+
+    // ...but skips re-hydration on both visibilitychange and window-restored when paused === true.
+    act(() => emit('monitoring-paused', { paused: true }));
+    expect(hook.paused()).toBe(true);
+    const countWhilePaused = historyRequests.length;
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      emit('window-restored', undefined);
+    });
+    expect(historyRequests.length).toBe(countWhilePaused);
+    hook.unmount();
   });
 });

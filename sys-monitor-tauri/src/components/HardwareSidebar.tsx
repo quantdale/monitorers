@@ -204,7 +204,7 @@ interface Props {
 // useHardwareProfile), so the whole sidebar subtree skips those renders.
 export const HardwareSidebar = memo(function HardwareSidebar({ open, overlay = false, onClose, profileState, profile: suppliedProfile, memTotalGb }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const { settings, save } = useSettings();
+  const { settings, save, loaded } = useSettings();
   const profile = suppliedProfile !== undefined ? suppliedProfile : profileState?.profile ?? null;
   const loading = suppliedProfile === undefined ? profileState?.loading ?? false : profile === null;
   const profileError = suppliedProfile === undefined ? profileState?.error ?? null : null;
@@ -215,7 +215,7 @@ export const HardwareSidebar = memo(function HardwareSidebar({ open, overlay = f
     : [];
 
   useEffect(() => {
-    if (!profile) return;
+    if (!loaded || !profile) return;
     const defaultIds = defaultSidebarCardOrder(profile);
     if (defaultIds.length > 0) {
       const saved = settings.sidebarCardOrder ?? [];
@@ -224,7 +224,7 @@ export const HardwareSidebar = memo(function HardwareSidebar({ open, overlay = f
         save({ sidebarCardOrder: next });
       }
     }
-  }, [profile, settings.sidebarCardOrder, save]);
+  }, [loaded, profile, settings.sidebarCardOrder, save]);
 
   const sensors = useCardSensors();
 
@@ -241,6 +241,27 @@ export const HardwareSidebar = memo(function HardwareSidebar({ open, overlay = f
         });
       }
     }
+  }
+
+  function getSidebarCardLabel(id: string): string | undefined {
+    if (!profile) return undefined;
+    if (id === 'sb_cpu') return 'Processor';
+    if (id === 'sb_memory') return 'Memory';
+    if (id === 'sb_network') return 'Network';
+    if (id.startsWith('sb_gpu_')) {
+      const key = id.slice('sb_gpu_'.length);
+      const idx = profile.gpus.findIndex((entry) => entry.key === key);
+      if (idx >= 0) {
+        return profile.gpus.length > 1 ? `Graphics ${idx + 1}` : 'Graphics';
+      }
+      return 'Graphics';
+    }
+    if (id.startsWith('sb_disk_')) {
+      const key = id.slice('sb_disk_'.length);
+      const disk = profile.disks.find((entry) => entry.key === key);
+      return `Storage ${disk?.name || key}`;
+    }
+    return undefined;
   }
 
   function renderCardContent(id: string, dragHandle: React.ReactNode): React.ReactNode {
@@ -308,7 +329,7 @@ export const HardwareSidebar = memo(function HardwareSidebar({ open, overlay = f
           <div style={{ borderTop: divider, paddingTop: 8 }}>
             <div style={rowStyle}>
               <span style={labelStyle}>Total RAM</span>
-              <span style={valueStyle}>
+              <span style={{ ...valueStyle, fontVariantNumeric: 'tabular-nums' }}>
                 {memTotalGb != null && formatGigabytes(memTotalGb) !== '—'
                   ? `${formatGigabytes(memTotalGb)} GB`
                   : '—'}
@@ -455,7 +476,7 @@ export const HardwareSidebar = memo(function HardwareSidebar({ open, overlay = f
               <motion.div variants={staggerParent(0.04)} initial="hidden" animate="visible" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 {cardOrder.map((id) => (
                   <motion.div key={id} variants={fadeSwap}>
-                    <SortableSidebarCard id={id}>
+                    <SortableSidebarCard id={id} label={getSidebarCardLabel(id)}>
                       {(dragHandle) => renderCardContent(id, dragHandle)}
                     </SortableSidebarCard>
                   </motion.div>

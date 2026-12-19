@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   DndContext,
@@ -11,8 +12,11 @@ import {
   rectSortingStrategy,
 } from '@dnd-kit/sortable';
 import { useMetrics } from './hooks/useMetrics';
-import { useSettings, WINDOW_SECS_OPTIONS } from './hooks/useSettings';
+import { LiveScalarStoreContext, useLiveStatusScalars } from './hooks/liveScalarStore';
+import { LIVE_CADENCE_OPTIONS, type LiveCadenceMs, useSettings, WINDOW_SECS_OPTIONS } from './hooks/useSettings';
+import { useFocusBoundary } from './hooks/useFocusBoundary';
 import { TimeRangeSelector } from './components/TimeRangeSelector';
+import { CadenceSelector } from './components/CadenceSelector';
 import { ViewModeSelector } from './components/ViewModeSelector';
 import { MetricCardSelector } from './components/MetricCardSelector';
 import { MetricsConnectionError } from './components/MetricsConnectionError';
@@ -34,14 +38,18 @@ import { useCardSensors } from './hooks/useCardSensors';
 import { cardDropTarget } from './cardDropTarget';
 import { useMediaQuery } from './hooks/useMediaQuery';
 import { SIDEBAR_OVERLAY_MEDIA } from './sidebarLayout';
-import { PanelLeft, Activity, EyeOff, RotateCcw } from 'lucide-react';
+import { PanelLeft, Activity, EyeOff, Pause, Play, RotateCcw, X } from 'lucide-react';
 import {
   accent,
+  accentTint,
   border,
+  controlShell,
   danger,
   dangerBorder,
   dangerText,
   dangerTint,
+  divider,
+  fontMono,
   fontSans,
   ok,
   okBorder,
@@ -51,6 +59,7 @@ import {
   radius,
   surface,
   surfaceSunken,
+  textFaint,
   textMuted,
   textPrimary,
   textSecondary,
@@ -60,7 +69,7 @@ import {
   warnText,
   warnTint,
 } from './design/tokens';
-import { Button } from './components/Controls';
+import { Button, GlassPanel } from './components/Controls';
 import {
   staggerDelay,
   fadeSwap,
@@ -69,6 +78,7 @@ import {
   staggerParent,
   tapScale,
 } from './design/motion';
+import type { CollectorStatus } from './types/metrics';
 
 // Labels for the legal history-window sizes (values come from WINDOW_SECS_OPTIONS
 // in useSettings.ts, the single source of truth for what windowSecs is valid).
@@ -77,6 +87,7 @@ const TIME_OPTION_LABELS: Record<(typeof WINDOW_SECS_OPTIONS)[number], string> =
   60: '1m',
   300: '5m',
   600: '10m',
+  900: '15m',
   1800: '30m',
   3600: '1h',
 };
@@ -84,6 +95,18 @@ const TIME_OPTION_LABELS: Record<(typeof WINDOW_SECS_OPTIONS)[number], string> =
 const TIME_OPTIONS = WINDOW_SECS_OPTIONS.map((value) => ({
   value,
   label: TIME_OPTION_LABELS[value],
+}));
+
+const CADENCE_OPTION_LABELS: Record<LiveCadenceMs, string> = {
+  250: '0.25s',
+  1000: '1s',
+  2000: '2s',
+  5000: '5s',
+};
+
+const CADENCE_OPTIONS = LIVE_CADENCE_OPTIONS.map((value) => ({
+  value,
+  label: CADENCE_OPTION_LABELS[value],
 }));
 
 // Stable identity for "no saved order yet": `settings.cardOrder ?? []` built a
@@ -98,6 +121,8 @@ const EMPTY_CARD_ORDER: string[] = [];
 const STATUS_DOT: Record<string, string> = {
   starting: accent,
   healthy: ok,
+  degraded: warn,
+  paused: textMuted,
   recovering: warn,
   failed: danger,
   stopping: textMuted,
@@ -105,6 +130,8 @@ const STATUS_DOT: Record<string, string> = {
 const STATUS_TEXT: Record<string, string> = {
   starting: textSecondary,
   healthy: okText,
+  degraded: warnText,
+  paused: textSecondary,
   recovering: warnText,
   failed: dangerText,
   stopping: textMuted,
@@ -112,6 +139,8 @@ const STATUS_TEXT: Record<string, string> = {
 const STATUS_TINT: Record<string, string> = {
   starting: surfaceSunken,
   healthy: okTint,
+  degraded: warnTint,
+  paused: surfaceSunken,
   recovering: warnTint,
   failed: dangerTint,
   stopping: surfaceSunken,
@@ -119,21 +148,435 @@ const STATUS_TINT: Record<string, string> = {
 const STATUS_BORDER: Record<string, string> = {
   starting: border,
   healthy: okBorder,
+  degraded: warnBorder,
+  paused: border,
   recovering: warnBorder,
   failed: dangerBorder,
   stopping: border,
 };
 const STATUS_LABEL: Record<string, string> = {
   starting: 'Starting',
-  healthy: 'Healthy',
+  healthy: 'Live',
+  degraded: 'Degraded',
+  paused: 'Paused',
   recovering: 'Recovering',
   failed: 'Failed',
   stopping: 'Stopping',
 };
 
+const DEGRADED_SENSOR_LABELS: Record<string, string> = {
+  pdh_query: 'PDH counter query unavailable',
+  gpu_pdh: 'GPU PDH counter unavailable',
+  disk_pdh: 'Disk PDH counter unavailable',
+  wmi_enrichment: 'WMI enrichment unavailable',
+  nvml: 'NVIDIA NVML telemetry unavailable',
+};
+
+const UNAVAILABLE_SENSOR_LABELS: Record<string, string> = {
+  cpu_temp: 'CPU temp: unavailable in standard user mode',
+  nvidia_standby: 'NVIDIA dGPU: idle / low-power standby',
+  nvml_unavailable: 'NVML telemetry: unavailable in standard user mode',
+};
+
 /** States where a heartbeat animation is meaningful ("still alive"). */
 function isLive(state: string | null): boolean {
   return state === 'healthy' || state === 'starting';
+}
+
+function Spinner({ size = 13, color = accent }: { size?: number; color?: string }) {
+  return (
+    <motion.span
+      className="playful-spin"
+      aria-hidden="true"
+      style={{
+        width: size,
+        height: size,
+        borderRadius: '50%',
+        border: `2px solid ${color}`,
+        borderTopColor: 'transparent',
+        flexShrink: 0,
+        display: 'inline-block',
+      }}
+    />
+  );
+}
+
+interface CollectorStatusPillProps {
+  pillKind: string;
+  collectorState: string | null;
+  paused: boolean;
+  degradedSensors: string[];
+  unavailableSensors: string[];
+  selfCpuPct: number | null;
+  selfRamMb: number | null;
+  selfWebviewCpuPct: number | null;
+  selfWebviewRamMb: number | null;
+  lifecycle: CollectorStatus | null;
+  collectorError: string | null;
+  disabled: boolean;
+}
+
+function CollectorStatusPill({
+  pillKind,
+  collectorState,
+  paused,
+  degradedSensors,
+  unavailableSensors,
+  selfCpuPct,
+  selfRamMb,
+  selfWebviewCpuPct,
+  selfWebviewRamMb,
+  lifecycle,
+  collectorError,
+  disabled,
+}: CollectorStatusPillProps) {
+  const liveStatus = useLiveStatusScalars({
+    degradedSensors,
+    unavailableSensors,
+    selfCpuPct,
+    selfRamMb,
+    selfWebviewCpuPct,
+    selfWebviewRamMb,
+  });
+  const effectiveDegraded = liveStatus.degradedSensors;
+  const effectiveUnavailable = liveStatus.unavailableSensors;
+  const effectiveSelfCpu = liveStatus.selfCpuPct;
+  const effectiveSelfRam = liveStatus.selfRamMb;
+  const effectiveWebviewCpu = liveStatus.selfWebviewCpuPct;
+  const effectiveWebviewRam = liveStatus.selfWebviewRamMb;
+  const effectivePillKind =
+    collectorState === 'healthy' && !paused
+      ? effectiveDegraded.length > 0
+        ? 'degraded'
+        : 'healthy'
+      : pillKind;
+
+  const [pinnedOpen, setPinnedOpen] = useState(false);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const pillRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const hoverTimer = useRef<number | null>(null);
+  const returnFocus = useRef(false);
+
+  const open = (pinnedOpen || hoverOpen) && !disabled;
+  const label = STATUS_LABEL[effectivePillKind] ?? effectivePillKind;
+
+  useEffect(() => {
+    if (disabled) {
+      setPinnedOpen(false);
+      setHoverOpen(false);
+    }
+  }, [disabled]);
+
+  const cancelHoverClose = useCallback(() => {
+    if (hoverTimer.current !== null) {
+      window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    cancelHoverClose();
+    hoverTimer.current = window.setTimeout(() => {
+      hoverTimer.current = null;
+      setHoverOpen(false);
+    }, 120);
+  }, [cancelHoverClose]);
+
+  useEffect(() => () => cancelHoverClose(), [cancelHoverClose]);
+
+  const [position, setPosition] = useState({ top: 8, left: 8, width: 260, maxHeight: 280 });
+  useLayoutEffect(() => {
+    if (!open) return;
+    function reposition() {
+      const trigger = pillRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      const width = Math.min(280, window.innerWidth - 16);
+      const below = Math.max(0, window.innerHeight - rect.bottom - 14);
+      const above = Math.max(0, rect.top - 14);
+      const useBelow = below >= Math.min(180, above);
+      const maxHeight = Math.min(280, window.innerHeight - 16, useBelow ? below : above);
+      setPosition({
+        width,
+        maxHeight,
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+        top: Math.max(
+          8,
+          Math.min(useBelow ? rect.bottom + 6 : rect.top - maxHeight - 6, window.innerHeight - maxHeight - 8),
+        ),
+      });
+    }
+    reposition();
+    window.addEventListener('resize', reposition);
+    document.addEventListener('scroll', reposition, true);
+    return () => {
+      window.removeEventListener('resize', reposition);
+      document.removeEventListener('scroll', reposition, true);
+    };
+  }, [open]);
+
+  useFocusBoundary(pinnedOpen && !disabled, popoverRef);
+
+  useEffect(() => {
+    if (!pinnedOpen && returnFocus.current) {
+      returnFocus.current = false;
+      if (!disabled) pillRef.current?.focus();
+    }
+  }, [pinnedOpen, disabled]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onPointerDown(e: MouseEvent) {
+      const target = e.target as Node;
+      if (!pillRef.current?.contains(target) && !popoverRef.current?.contains(target)) {
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        returnFocus.current = pinnedOpen;
+        setPinnedOpen(false);
+        setHoverOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, pinnedOpen]);
+
+  const hasCpu = effectiveSelfCpu != null && Number.isFinite(effectiveSelfCpu);
+  const hasRam = effectiveSelfRam != null && Number.isFinite(effectiveSelfRam);
+  const selfOverheadText =
+    hasCpu && hasRam
+      ? `${effectiveSelfCpu.toFixed(1)}% · ${Math.round(effectiveSelfRam)} MB`
+      : hasCpu
+        ? `${effectiveSelfCpu.toFixed(1)}%`
+        : hasRam
+          ? `${Math.round(effectiveSelfRam)} MB`
+          : null;
+  const hasWebviewCpu = effectiveWebviewCpu != null && Number.isFinite(effectiveWebviewCpu);
+  const hasWebviewRam = effectiveWebviewRam != null && Number.isFinite(effectiveWebviewRam);
+
+  return (
+    <>
+      <motion.button
+        ref={pillRef}
+        type="button"
+        data-testid="collector-status-pill"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? 'collector-status-popover' : undefined}
+        aria-label={`Collector status: ${label}`}
+        title={`Metrics collection: ${label}`}
+        disabled={disabled}
+        onClick={() => setPinnedOpen((prev) => !prev)}
+        onMouseEnter={() => {
+          cancelHoverClose();
+          setHoverOpen(true);
+        }}
+        onMouseLeave={scheduleHoverClose}
+        variants={riseItem}
+        initial="hidden"
+        animate="visible"
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 7,
+          padding: '3px 11px',
+          borderRadius: radius.pill,
+          border: STATUS_BORDER[effectivePillKind] ?? border,
+          background: STATUS_TINT[effectivePillKind] ?? surfaceSunken,
+          fontSize: type.micro,
+          fontWeight: 700,
+          fontFamily: fontSans,
+          color: STATUS_TEXT[effectivePillKind] ?? textMuted,
+          cursor: disabled ? 'default' : 'pointer',
+        }}
+      >
+        {/* Heartbeat only while the collector is actually streaming — a
+            pulsing dot on a failed/paused collector would lie. */}
+        <span style={{ position: 'relative', display: 'inline-flex', width: 7, height: 7, flexShrink: 0 }}>
+          {isLive(effectivePillKind) && (
+            <span
+              aria-hidden="true"
+              className="live-halo"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                borderRadius: '50%',
+                background: STATUS_DOT[effectivePillKind] ?? textMuted,
+              }}
+            />
+          )}
+          <span
+            aria-hidden="true"
+            className={isLive(effectivePillKind) ? 'live-pulse' : undefined}
+            style={{
+              position: 'relative',
+              width: 7,
+              height: 7,
+              borderRadius: '50%',
+              background: STATUS_DOT[effectivePillKind] ?? textMuted,
+            }}
+          />
+        </span>
+        <span>{label}</span>
+        {selfOverheadText && (
+          <span
+            data-testid="collector-self-overhead"
+            style={{
+              fontFamily: fontMono,
+              fontVariantNumeric: 'tabular-nums',
+              fontWeight: 500,
+              opacity: 0.88,
+              borderLeft: '1px solid rgba(255, 255, 255, 0.14)',
+              paddingLeft: 7,
+            }}
+          >
+            {selfOverheadText}
+          </span>
+        )}
+      </motion.button>
+
+      {createPortal(
+        <AnimatePresence>
+          {open && (
+            <GlassPanel
+              id="collector-status-popover"
+              role="dialog"
+              aria-label="Collector health details"
+              tabIndex={-1}
+              panelRef={popoverRef}
+              style={{
+                position: 'fixed',
+                ...position,
+                overflowY: 'auto',
+                padding: '10px 12px',
+                zIndex: 100,
+                fontFamily: fontSans,
+                color: textPrimary,
+                transformOrigin: 'top left',
+              }}
+            >
+              <div
+                onMouseEnter={cancelHoverClose}
+                onMouseLeave={scheduleHoverClose}
+                style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <span style={{ fontSize: type.label, fontWeight: 700, color: STATUS_TEXT[effectivePillKind] ?? textPrimary }}>
+                    {label}
+                  </span>
+                  {pinnedOpen && (
+                    <button
+                      type="button"
+                      aria-label="Close collector health details"
+                      onClick={() => {
+                        returnFocus.current = true;
+                        setPinnedOpen(false);
+                        setHoverOpen(false);
+                      }}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        padding: 3,
+                        borderRadius: radius.chip,
+                        color: textMuted,
+                      }}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                {effectiveDegraded.length > 0 ? (
+                  <div style={{ borderTop: divider, paddingTop: 7 }}>
+                    <div style={{ fontSize: type.micro, fontWeight: 650, color: warnText, marginBottom: 4 }}>
+                      Degraded sensors
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 16, fontSize: type.micro, color: textSecondary, lineHeight: 1.5 }}>
+                      {effectiveDegraded.map((tag) => (
+                        <li key={tag}>{DEGRADED_SENSOR_LABELS[tag] ?? tag}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : collectorState === 'recovering' || collectorState === 'failed' ? (
+                  <div style={{ borderTop: divider, paddingTop: 7, fontSize: type.micro, color: textSecondary, lineHeight: 1.45 }}>
+                    <div>{collectorError ?? lifecycle?.reason ?? 'Collector session interrupted.'}</div>
+                    {lifecycle && (
+                      <div style={{ color: textMuted, marginTop: 3, fontFamily: fontMono, fontVariantNumeric: 'tabular-nums' }}>
+                        Attempt {lifecycle.attempt} / {lifecycle.max_attempts} · Gen {lifecycle.generation}
+                      </div>
+                    )}
+                  </div>
+                ) : paused ? (
+                  <div style={{ borderTop: divider, paddingTop: 7, fontSize: type.micro, color: textSecondary }}>
+                    Telemetry polling paused.
+                  </div>
+                ) : (
+                  <div style={{ borderTop: divider, paddingTop: 7, fontSize: type.micro, color: textSecondary }}>
+                    All sensors operational.
+                  </div>
+                )}
+
+                {effectiveUnavailable.length > 0 && (
+                  <div style={{ borderTop: divider, paddingTop: 7 }}>
+                    <div style={{ fontSize: type.micro, fontWeight: 650, color: textMuted, marginBottom: 4 }}>
+                      Sensor notes
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 16, fontSize: type.micro, color: textSecondary, lineHeight: 1.5 }}>
+                      {effectiveUnavailable.map((tag) => (
+                        <li key={tag}>{UNAVAILABLE_SENSOR_LABELS[tag] ?? tag}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {(selfOverheadText || hasWebviewCpu || hasWebviewRam) && (
+                  <div
+                    style={{
+                      borderTop: divider,
+                      paddingTop: 7,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      fontSize: type.micro,
+                      color: textMuted,
+                      fontFamily: fontMono,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {selfOverheadText && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span>App overhead</span>
+                        <span style={{ color: textPrimary }}>{selfOverheadText}</span>
+                      </div>
+                    )}
+                    {(hasWebviewCpu || hasWebviewRam) && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', paddingLeft: 8, opacity: 0.85 }}>
+                        <span>WebView2</span>
+                        <span style={{ color: textSecondary }}>
+                          {`${hasWebviewCpu ? effectiveWebviewCpu.toFixed(1) : '—'}% · ${hasWebviewRam ? Math.round(effectiveWebviewRam) : '—'} MB`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </GlassPanel>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
+    </>
+  );
 }
 
 /**
@@ -271,8 +714,7 @@ function SkeletonCard({ delay, height }: { delay: number; height: number }) {
 }
 
 export default function App() {
-  const { settings, save, loaded, error: settingsError, saveError } = useSettings();
-  const cardOrder = settings.cardOrder ?? EMPTY_CARD_ORDER;
+  const { settings, save, loaded, error: settingsError, saveError, dismissSaveError } = useSettings();
   const hiddenCardIds = useMemo(() => new Set(settings.hiddenCardIds), [settings.hiddenCardIds]);
   const viewMode = settings.viewMode;
   const windowSecs = settings.windowSecs;
@@ -331,9 +773,62 @@ export default function App() {
   }, [sidebarOverlay, sidebarOpen]);
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
   const hardwareProfileState = useHardwareProfile();
-  const { metrics, historyLoadError, lifecycle, retryMetrics, reloadConnection, connectionPending } = useMetrics(windowSecs);
+  const {
+    metrics,
+    scalarStore,
+    historyLoadError,
+    lifecycle,
+    retryMetrics,
+    reloadConnection,
+    connectionPending,
+    paused,
+    togglePaused,
+  } = useMetrics(windowSecs, loaded, false, settings.liveCadenceMs);
   const collectorState = lifecycle?.state ?? metrics?.collectorState ?? null;
   const [retryPending, setRetryPending] = useState(false);
+
+  const hasMetrics = metrics !== null;
+  const diskKeysJson = metrics ? JSON.stringify(metrics.disks.map((d) => d.key)) : '[]';
+  const gpuKeysJson = metrics ? JSON.stringify(metrics.gpus.map((g) => g.key)) : '[]';
+  const defaultCardOrder = useMemo(() => {
+    if (!hasMetrics) return EMPTY_CARD_ORDER;
+    const diskKeys = JSON.parse(diskKeysJson) as string[];
+    const gpuKeys = JSON.parse(gpuKeysJson) as string[];
+    return [
+      'cpu',
+      'memory',
+      ...diskKeys.map((k) => `disk_${k}`),
+      'network',
+      ...gpuKeys.map((k) => `gpu_${k}`),
+    ];
+  }, [hasMetrics, diskKeysJson, gpuKeysJson]);
+  const cardOrder = settings.cardOrder ?? defaultCardOrder;
+
+  useEffect(() => {
+    if (!loaded || settingsError) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat) return;
+      if (event.code !== 'Space' && event.key !== ' ') return;
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      if (sidebarOverlay && sidebarOpen) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const active = document.activeElement instanceof Element ? document.activeElement : null;
+      const interactiveSelector =
+        'input, select, textarea, button, [role="button"], [role="switch"], [role="dialog"], [role="combobox"], [role="menu"], [role="menuitem"], a[href], [contenteditable="true"]';
+      if (
+        target?.closest(interactiveSelector) ||
+        active?.closest(interactiveSelector) ||
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        (active instanceof HTMLElement && active.isContentEditable)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      void togglePaused();
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [loaded, settingsError, sidebarOverlay, sidebarOpen, togglePaused]);
 
   function handleRetryMetrics() {
     if (retryPending) return;
@@ -439,18 +934,7 @@ export default function App() {
             marginBottom: 20,
           }}
         >
-          <motion.span
-            className="playful-spin"
-            style={{
-              width: 16,
-              height: 16,
-              borderRadius: '50%',
-              border: `2px solid ${accent}`,
-              borderTopColor: 'transparent',
-              display: 'inline-block',
-            }}
-            aria-hidden="true"
-          />
+          <Spinner size={16} />
           <span style={{ fontSize: type.body }}>Loading settings…</span>
         </div>
       </motion.div>
@@ -473,8 +957,15 @@ export default function App() {
     if (id === 'network') return 'Network';
     if (id.startsWith('disk_')) return `Disk ${id.slice('disk_'.length)}`;
     if (id.startsWith('gpu_')) {
-      const gpuName = metrics.gpus.find(g => `gpu_${g.key}` === id)?.name;
-      if (gpuName) return gpuName;
+      const gpu = metrics.gpus.find((g) => `gpu_${g.key}` === id);
+      if (gpu?.name) {
+        const sameName = metrics.gpus.filter((g) => g.name === gpu.name);
+        if (sameName.length > 1) {
+          const dupOrdinal = sameName.findIndex((g) => g.key === gpu.key) + 1;
+          return `${gpu.name} (${dupOrdinal})`;
+        }
+        return gpu.name;
+      }
     }
     return fallbackCardLabel(id);
   }
@@ -491,6 +982,32 @@ export default function App() {
     if (next) save({ cardOrder: next });
   }
 
+  function handleResetLayout() {
+    void save({
+      cardOrder: null,
+      hiddenCardIds: [],
+      sidebarCardOrder: null,
+      viewMode: 'default',
+      windowSecs: 60,
+      liveCadenceMs: 250,
+    });
+  }
+
+  const degradedSensors = metrics?.degradedSensors ?? EMPTY_CARD_ORDER;
+  const unavailableSensors = metrics?.unavailableSensors ?? EMPTY_CARD_ORDER;
+  const pillKind =
+    collectorState === 'failed'
+      ? 'failed'
+      : collectorState === 'recovering'
+        ? 'recovering'
+        : collectorState === 'stopping'
+          ? 'stopping'
+          : paused
+            ? 'paused'
+            : collectorState === 'healthy' && degradedSensors.length > 0
+              ? 'degraded'
+              : collectorState;
+
   const containerStyle =
     viewMode === 'tile'
       ? // auto-fit + minmax keeps the two Tile tracks EQUAL: a bare `1fr 1fr`
@@ -504,6 +1021,7 @@ export default function App() {
   const strategy = viewMode === 'tile' ? rectSortingStrategy : verticalListSortingStrategy;
 
   return (
+    <LiveScalarStoreContext.Provider value={scalarStore ?? null}>
     <div style={{ display: 'flex', height: '100vh', fontFamily: fontSans, position: 'relative', zIndex: 1 }}>
       <HardwareSidebar
         open={sidebarOpen}
@@ -576,55 +1094,21 @@ export default function App() {
         <h1 style={{ fontSize: type.pageTitle, fontWeight: 700, color: textPrimary, margin: 0, letterSpacing: '-0.025em' }}>
           System Monitor
         </h1>
-        {collectorState && (
-          <motion.span
-            data-testid="collector-status-pill"
-            title={`Metrics collection is ${STATUS_LABEL[collectorState] ?? collectorState}`}
-            variants={riseItem}
-            initial="hidden"
-            animate="visible"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 7,
-              padding: '3px 11px',
-              borderRadius: radius.pill,
-              border: STATUS_BORDER[collectorState] ?? border,
-              background: STATUS_TINT[collectorState] ?? surfaceSunken,
-              fontSize: type.micro,
-              fontWeight: 700,
-              color: STATUS_TEXT[collectorState] ?? textMuted,
-            }}
-          >
-            {/* Heartbeat only while the collector is actually streaming — a
-                pulsing dot on a failed collector would lie. */}
-            <span style={{ position: 'relative', display: 'inline-flex', width: 7, height: 7, flexShrink: 0 }}>
-              {isLive(collectorState) && (
-                <span
-                  aria-hidden="true"
-                  className="live-halo"
-                  style={{
-                    position: 'absolute',
-                    inset: 0,
-                    borderRadius: '50%',
-                    background: STATUS_DOT[collectorState] ?? textMuted,
-                  }}
-                />
-              )}
-              <span
-                aria-hidden="true"
-                className={isLive(collectorState) ? 'live-pulse' : undefined}
-                style={{
-                  position: 'relative',
-                  width: 7,
-                  height: 7,
-                  borderRadius: '50%',
-                  background: STATUS_DOT[collectorState] ?? textMuted,
-                }}
-              />
-            </span>
-            {STATUS_LABEL[collectorState] ?? collectorState}
-          </motion.span>
+        {pillKind && (
+          <CollectorStatusPill
+            pillKind={pillKind}
+            collectorState={collectorState}
+            paused={paused}
+            degradedSensors={degradedSensors}
+            unavailableSensors={unavailableSensors}
+            selfCpuPct={metrics?.selfCpuPct ?? null}
+            selfRamMb={metrics?.selfRamMb ?? null}
+            selfWebviewCpuPct={metrics?.selfWebviewCpuPct ?? null}
+            selfWebviewRamMb={metrics?.selfWebviewRamMb ?? null}
+            lifecycle={lifecycle}
+            collectorError={metrics?.collectorError ?? null}
+            disabled={sidebarOverlay && sidebarOpen}
+          />
         )}
       </div>
 
@@ -658,6 +1142,13 @@ export default function App() {
               onChange={(value) => save({ windowSecs: value })}
             />
           </motion.div>
+          <motion.div variants={riseItem}>
+            <CadenceSelector
+              options={CADENCE_OPTIONS}
+              value={settings.liveCadenceMs}
+              onChange={(value) => save({ liveCadenceMs: value })}
+            />
+          </motion.div>
           {metrics && cardOrder.length > 0 && (
             <motion.div variants={riseItem}>
               <MetricCardSelector
@@ -669,6 +1160,67 @@ export default function App() {
               />
             </motion.div>
           )}
+          <motion.div variants={riseItem}>
+            <Button
+              data-testid="pause-stream-button"
+              aria-pressed={paused}
+              aria-label={paused ? 'Resume live stream' : 'Pause live stream'}
+              title={paused ? 'Resume live stream (Space)' : 'Pause live stream (Space)'}
+              variant={paused ? 'primary' : 'default'}
+              onClick={() => void togglePaused()}
+            >
+              {paused ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
+              <span>{paused ? 'Resume' : 'Pause'}</span>
+            </Button>
+          </motion.div>
+          <motion.div variants={riseItem}>
+            <Button
+              data-testid="reset-layout-button"
+              aria-label="Reset layout"
+              title="Reset layout to defaults"
+              onClick={handleResetLayout}
+            >
+              <RotateCcw size={14} aria-hidden="true" />
+              <span>Reset</span>
+            </Button>
+          </motion.div>
+          <motion.div variants={riseItem}>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.minimizeToTray}
+              data-testid="minimize-to-tray-toggle"
+              aria-label="Minimize to tray on close"
+              title={settings.minimizeToTray ? 'Minimize to tray on close: On' : 'Minimize to tray on close: Off'}
+              onClick={() => void save({ minimizeToTray: !settings.minimizeToTray })}
+              style={{
+                ...controlShell,
+                padding: '6px 10px',
+                minHeight: 36,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: type.label,
+                fontFamily: fontSans,
+                fontWeight: 600,
+                color: settings.minimizeToTray ? textPrimary : textMuted,
+                background: settings.minimizeToTray ? accentTint : controlShell.background,
+                border: settings.minimizeToTray ? `1px solid ${accent}66` : controlShell.border,
+              }}
+            >
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: '50%',
+                  background: settings.minimizeToTray ? accent : textFaint,
+                  flexShrink: 0,
+                }}
+              />
+              <span>Tray</span>
+            </button>
+          </motion.div>
         </motion.div>
         <motion.div variants={riseItem} initial="hidden" animate="visible">
           <ViewModeSelector value={viewMode} onChange={(mode) => save({ viewMode: mode })} />
@@ -701,25 +1253,13 @@ export default function App() {
               gap: 9,
             }}
           >
-            <motion.span
-              className="playful-spin"
-              aria-hidden="true"
-              style={{
-                width: 13,
-                height: 13,
-                borderRadius: '50%',
-                border: `2px solid ${warnText}`,
-                borderTopColor: 'transparent',
-                flexShrink: 0,
-                display: 'inline-block',
-              }}
-            />
+            <Spinner size={13} color={warnText} />
             Metrics collection interrupted. Recovering…
           </motion.div>
         )}
       </AnimatePresence>
       <AnimatePresence initial={false}>
-        {(collectorState === 'failed' || metrics?.collectorError) && collectorState !== 'recovering' && (
+        {(collectorState === 'failed' || metrics?.collectorError) && collectorState !== 'recovering' && collectorState !== 'starting' && (
           <motion.div
             key="failed"
             data-testid="collector-error-banner"
@@ -804,9 +1344,34 @@ export default function App() {
               padding: '9px 13px',
               marginBottom: 12,
               fontSize: type.body,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
             }}
           >
-            Settings couldn't be saved — {saveError}. Changes are kept in memory for this session.
+            <span>
+              Settings couldn't be saved — {saveError}. Changes are kept in memory for this session.
+            </span>
+            <button
+              type="button"
+              data-testid="dismiss-save-error"
+              aria-label="Dismiss save error"
+              onClick={dismissSaveError}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 4,
+                minWidth: 28,
+                minHeight: 28,
+                borderRadius: radius.chip,
+                color: warnText,
+                flexShrink: 0,
+              }}
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
           </motion.div>
         )}
       </AnimatePresence>
@@ -857,18 +1422,7 @@ export default function App() {
                 gap: 8,
               }}
             >
-              <motion.span
-                className="playful-spin"
-                aria-hidden="true"
-                style={{
-                  width: 13,
-                  height: 13,
-                  borderRadius: '50%',
-                  border: `2px solid ${accent}`,
-                  borderTopColor: 'transparent',
-                  display: 'inline-block',
-                }}
-              />
+              <Spinner size={13} />
               Collecting metrics…
             </motion.div>
             <div aria-hidden="true" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -905,5 +1459,6 @@ export default function App() {
         </div>
       </div>
     </div>
+    </LiveScalarStoreContext.Provider>
   );
 }

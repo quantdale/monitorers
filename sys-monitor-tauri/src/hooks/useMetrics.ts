@@ -11,7 +11,7 @@ import type {
   MetricsSnapshot,
 } from '../types/metrics';
 import { isTauri } from '../utils';
-import { getSimBackend } from '../sim/mockBackend';
+import { LiveScalarStore, shallowStringArrayEqual } from './liveScalarStore';
 
 // Keep in sync with `HISTORY_CAPACITY` in src-tauri/src/state.rs.
 export const MAX_HISTORY = 3600;
@@ -22,8 +22,9 @@ export const MAX_HISTORY = 3600;
  * monotonic-time cushion prevents a late browser event from dropping a card.
  */
 const PRUNE_GRACE_MS = 5000;
+const EMPTY_STRING_ARRAY: string[] = [];
 
-export const EXPECTED_SCHEMA_VERSION = 7;
+export const EXPECTED_SCHEMA_VERSION = 9;
 
 export const SCHEMA_MISMATCH_MESSAGE =
   'Frontend/backend metrics schema mismatch. Rebuild the application so both sides use the same version.';
@@ -113,7 +114,8 @@ function normalizeMetricValue(value: MetricValue): MetricValue {
 export function mergeDiskHistory(
   prev: DiskHistory[],
   snapshotDisks: MetricsSnapshot['disks'],
-  timestampsLength: number
+  timestampsLength: number,
+  pruneGraceMs = PRUNE_GRACE_MS
 ): DiskHistory[] {
   const now = performance.now();
   const updated: DiskHistory[] = [];
@@ -130,7 +132,7 @@ export function mergeDiskHistory(
         avg_response_ms: update.avg_response_ms,
         last_seen_ts: now,
       });
-    } else if (now - (disk.last_seen_ts ?? now) <= PRUNE_GRACE_MS) {
+    } else if (now - (disk.last_seen_ts ?? now) <= pruneGraceMs) {
       // Keep the card identity during the grace period, but add a real gap so
       // the missing sample cannot be mistaken for a frozen or zero reading.
       updated.push({
@@ -189,7 +191,8 @@ export function mergeLatestGpu(
 export function mergeGpuHistory(
   prev: GpuHistory[],
   snapshotGpus: MetricsSnapshot['gpus'],
-  timestampsLength: number
+  timestampsLength: number,
+  pruneGraceMs = PRUNE_GRACE_MS
 ): GpuHistory[] {
   const now = performance.now();
   const updated: GpuHistory[] = [];
@@ -207,7 +210,7 @@ export function mergeGpuHistory(
         nvidia: update.nvidia ?? null,
         last_seen_ts: now,
       });
-    } else if (now - (gpu.last_seen_ts ?? now) <= PRUNE_GRACE_MS) {
+    } else if (now - (gpu.last_seen_ts ?? now) <= pruneGraceMs) {
       updated.push({
         ...gpu,
         values: appendToHistory(aligned, null, MAX_HISTORY),
@@ -285,6 +288,12 @@ export interface SlicedHistory {
   net_recv: number[];
   net_sent: number[];
   gpus: SlicedGpuHistory[];
+  degradedSensors: string[];
+  unavailableSensors: string[];
+  selfCpuPct: number | null;
+  selfRamMb: number | null;
+  selfWebviewCpuPct: number | null;
+  selfWebviewRamMb: number | null;
   collectorError: string | null;
   /** Supervised-collector lifecycle state (null until first status arrives). */
   collectorState: CollectorLifecycleState | null;
@@ -331,13 +340,28 @@ export function resolveSnapshotTimestamp(
 export function appendSnapshotToHistory(
   previous: HistoryPayload | null,
   snapshot: MetricsSnapshot,
-  timestamp = resolveSnapshotTimestamp(snapshot, previous?.timestamps.at(-1) ?? 0)
+  timestamp = resolveSnapshotTimestamp(snapshot, previous?.timestamps.at(-1) ?? 0),
+  pruneGraceMs = PRUNE_GRACE_MS
 ): HistoryPayload | null {
   if (!shouldCommitHistory(snapshot.on_tick)) return previous;
   if (!previous) return seedHistoryFromSnapshot(snapshot, timestamp);
 
   const timestamps = appendToHistory(previous.timestamps, timestamp, MAX_HISTORY);
   const timestampLength = timestamps.length;
+  const prevDegraded = previous.degraded_sensors ?? EMPTY_STRING_ARRAY;
+  const nextDegraded = snapshot.degraded_sensors ?? prevDegraded;
+  const degraded_sensors = shallowStringArrayEqual(prevDegraded, nextDegraded)
+    ? prevDegraded
+    : nextDegraded.length === 0
+      ? EMPTY_STRING_ARRAY
+      : nextDegraded;
+  const prevUnavailable = previous.unavailable_sensors ?? EMPTY_STRING_ARRAY;
+  const nextUnavailable = snapshot.unavailable_sensors ?? prevUnavailable;
+  const unavailable_sensors = shallowStringArrayEqual(prevUnavailable, nextUnavailable)
+    ? prevUnavailable
+    : nextUnavailable.length === 0
+      ? EMPTY_STRING_ARRAY
+      : nextUnavailable;
   return {
     schema_version: EXPECTED_SCHEMA_VERSION,
     timestamps,
@@ -345,10 +369,18 @@ export function appendSnapshotToHistory(
     cpu_name: snapshot.cpu_name ?? previous.cpu_name,
     cpu_temp_c: snapshot.cpu_temp_c === undefined ? previous.cpu_temp_c ?? null : snapshot.cpu_temp_c,
     mem: appendToHistory(previous.mem, snapshot.mem, MAX_HISTORY),
-    disks: mergeDiskHistory(previous.disks, snapshot.disks, timestampLength),
+    disks: mergeDiskHistory(previous.disks, snapshot.disks, timestampLength, pruneGraceMs),
     net_recv: appendToHistory(previous.net_recv, snapshot.net_recv_kib_s, MAX_HISTORY),
     net_sent: appendToHistory(previous.net_sent, snapshot.net_sent_kib_s, MAX_HISTORY),
-    gpus: mergeGpuHistory(previous.gpus, snapshot.gpus, timestampLength),
+    gpus: mergeGpuHistory(previous.gpus, snapshot.gpus, timestampLength, pruneGraceMs),
+    degraded_sensors,
+    unavailable_sensors,
+    self_cpu_pct: snapshot.self_cpu_pct === undefined ? previous.self_cpu_pct ?? null : snapshot.self_cpu_pct,
+    self_ram_mb: snapshot.self_ram_mb === undefined ? previous.self_ram_mb ?? null : snapshot.self_ram_mb,
+    self_webview_cpu_pct:
+      snapshot.self_webview_cpu_pct === undefined ? previous.self_webview_cpu_pct ?? null : snapshot.self_webview_cpu_pct,
+    self_webview_ram_mb:
+      snapshot.self_webview_ram_mb === undefined ? previous.self_webview_ram_mb ?? null : snapshot.self_webview_ram_mb,
   };
 }
 
@@ -359,7 +391,8 @@ export function appendSnapshotToHistory(
  */
 export function reconcileHistoryWithLiveEvents(
   payload: HistoryPayload,
-  events: readonly { snapshot: MetricsSnapshot; timestamp: number }[]
+  events: readonly { snapshot: MetricsSnapshot; timestamp: number }[],
+  pruneGraceMs = PRUNE_GRACE_MS
 ): HistoryPayload {
   return events.reduce(
     (current, event) => {
@@ -369,7 +402,7 @@ export function reconcileHistoryWithLiveEvents(
       // boundary; events at or before the response tail are already covered.
       const newest = current.timestamps.at(-1);
       if (newest !== undefined && event.timestamp <= newest) return current;
-      return appendSnapshotToHistory(current, event.snapshot, event.timestamp) ?? current;
+      return appendSnapshotToHistory(current, event.snapshot, event.timestamp, pruneGraceMs) ?? current;
     },
     payload
   );
@@ -387,6 +420,12 @@ export function seedHistoryFromSnapshot(snapshot: MetricsSnapshot, timestamp = r
     net_recv: [snapshot.net_recv_kib_s],
     net_sent: [snapshot.net_sent_kib_s],
     gpus: mergeGpuHistory([], snapshot.gpus, 1),
+    degraded_sensors: snapshot.degraded_sensors ?? EMPTY_STRING_ARRAY,
+    unavailable_sensors: snapshot.unavailable_sensors ?? EMPTY_STRING_ARRAY,
+    self_cpu_pct: snapshot.self_cpu_pct ?? null,
+    self_ram_mb: snapshot.self_ram_mb ?? null,
+    self_webview_cpu_pct: snapshot.self_webview_cpu_pct ?? null,
+    self_webview_ram_mb: snapshot.self_webview_ram_mb ?? null,
   };
 }
 
@@ -399,6 +438,12 @@ function normalizeHistoryPayload(payload: HistoryPayload): HistoryPayload {
     mem: payload.mem ?? [],
     net_recv: payload.net_recv ?? [],
     net_sent: payload.net_sent ?? [],
+    degraded_sensors: payload.degraded_sensors ?? EMPTY_STRING_ARRAY,
+    unavailable_sensors: payload.unavailable_sensors ?? EMPTY_STRING_ARRAY,
+    self_cpu_pct: payload.self_cpu_pct ?? null,
+    self_ram_mb: payload.self_ram_mb ?? null,
+    self_webview_cpu_pct: payload.self_webview_cpu_pct ?? null,
+    self_webview_ram_mb: payload.self_webview_ram_mb ?? null,
     disks: (payload.disks ?? []).map((disk) => ({
       ...disk,
       values: (disk.values ?? []).map(normalizeMetricValue),
@@ -457,6 +502,7 @@ function metricsRequest<T>(work: Promise<T>, operation: string) {
 
 export interface UseMetricsResult {
   metrics: SlicedHistory | null;
+  scalarStore?: LiveScalarStore;
   /** Includes actionable schema mismatch text when an incompatible payload is rejected. */
   historyLoadError: string | null;
   /** Latest supervised-lifecycle status (null until one arrives). */
@@ -473,9 +519,24 @@ export interface UseMetricsResult {
    * because collection was not failed. `null` when no backend was reachable.
    */
   retryMetrics: () => Promise<CollectorLifecycleState | null>;
+  paused: boolean;
+  setPaused: (paused: boolean) => Promise<boolean>;
+  togglePaused: () => Promise<boolean>;
 }
 
-export function useMetrics(windowSeconds: number): UseMetricsResult {
+export function useMetrics(
+  windowSeconds: number,
+  enabled = true,
+  subscribeScalars = true,
+  liveCadenceMs = 250
+): UseMetricsResult {
+  const scalarStore = useMemo(() => new LiveScalarStore(), []);
+  const subscribeScalarsRef = useRef(subscribeScalars);
+  subscribeScalarsRef.current = subscribeScalars;
+  const pruneGraceMsRef = useRef(Math.max(PRUNE_GRACE_MS, liveCadenceMs * 4 + 1000));
+  pruneGraceMsRef.current = Math.max(PRUNE_GRACE_MS, liveCadenceMs * 4 + 1000);
+  const memTotalGbRef = useRef(Number.NaN);
+
   const [history, setHistory] = useState<HistoryPayload | null>(null);
   const [historyLoadError, setHistoryLoadError] = useState<string | null>(null);
   const [memGb, setMemGb] = useState({ used: Number.NaN, total: Number.NaN });
@@ -483,8 +544,10 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
   const [lifecycle, setLifecycle] = useState<CollectorStatus | null>(null);
   const [latestCpu, setLatestCpu] = useState<number | null>(null);
   const [latestGpu, setLatestGpu] = useState<Record<string, number>>({});
+  const [paused, setPausedState] = useState(false);
   const [connectionRevision, setConnectionRevision] = useState(0);
   const [registeredRevision, setRegisteredRevision] = useState(-1);
+  const [rehydrateRevision, setRehydrateRevision] = useState(0);
   const [historyPending, setHistoryPending] = useState(true);
   const [subscriptionPending, setSubscriptionPending] = useState(true);
   // Synchronous click fence: several activations in one task must still start
@@ -497,6 +560,8 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
   const subscriptionError = useRef<string | null>(null);
   const requestGeneration = useRef(0);
   const liveSequence = useRef(0);
+  const pausedRef = useRef(false);
+  const pendingRehydrateReset = useRef(false);
   /**
    * Newest timestamp seen from the backend (the seed response, or a previous
    * snapshot). Used ONLY as the documented fallback when a payload arrives with
@@ -512,14 +577,39 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
    * than observed reality and is discarded.
    */
   const appliedStatusSequence = useRef(0);
+  const appliedPausedSequence = useRef(0);
+
+  const lastLoadError = useRef<string | null>(null);
 
   // Single composition point for the actionable error surface: a live metric
   // schema fault outranks a lifecycle contract fault, which outranks a failed
   // history request. Each clears only through its own recovery proof.
-  const syncLoadError = () =>
-    setHistoryLoadError(
-      liveSchemaError.current ?? lifecycleSchemaError.current ?? subscriptionError.current ?? historyRequestError.current
-    );
+  const syncLoadError = () => {
+    const next =
+      liveSchemaError.current ?? lifecycleSchemaError.current ?? subscriptionError.current ?? historyRequestError.current;
+    if (next !== lastLoadError.current) {
+      lastLoadError.current = next;
+      setHistoryLoadError(next);
+    }
+  };
+
+  const triggerRehydrate = useCallback(() => {
+    pendingRehydrateReset.current = true;
+    setRehydrateRevision((rev) => rev + 1);
+  }, []);
+
+  const handlePausedChange = useCallback((nextPaused: boolean) => {
+    appliedPausedSequence.current += 1;
+    const wasPaused = pausedRef.current;
+    if (wasPaused === nextPaused) return;
+    pausedRef.current = nextPaused;
+    setPausedState(nextPaused);
+    if (wasPaused && !nextPaused) {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+        triggerRehydrate();
+      }
+    }
+  }, [triggerRehydrate]);
 
   /** Manual retry for an exhausted recovery budget (backend coalesces outside failed). */
   const retryMetrics = useCallback(async (): Promise<CollectorLifecycleState | null> => {
@@ -531,8 +621,28 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
         return null;
       }
     }
+    const { getSimBackend } = await import('../sim/mockBackend');
     return getSimBackend().retryCollection();
   }, []);
+
+  const setPaused = useCallback(async (nextPaused: boolean): Promise<boolean> => {
+    if (isTauri()) {
+      try {
+        const confirmed = await invoke<boolean>('set_monitoring_paused', { paused: nextPaused });
+        handlePausedChange(confirmed);
+        return confirmed;
+      } catch (error) {
+        console.warn('[useMetrics] set_monitoring_paused failed:', error);
+        return pausedRef.current;
+      }
+    }
+    const { getSimBackend } = await import('../sim/mockBackend');
+    const confirmed = getSimBackend().setPaused(nextPaused);
+    handlePausedChange(confirmed);
+    return confirmed;
+  }, [handlePausedChange]);
+
+  const togglePaused = useCallback(() => setPaused(!pausedRef.current), [setPaused]);
 
   const connectionPending = historyPending || subscriptionPending;
   useEffect(() => {
@@ -548,10 +658,22 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
   }, []);
 
   useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !pausedRef.current) {
+        triggerRehydrate();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [triggerRehydrate]);
+
+  useEffect(() => {
     // On an explicit reconnect, wait for listener registration attempts before
     // reading the ring. Events in that gap are recovered by the history read;
     // events during the read are reconciled by the existing sequence replay.
-    if (registeredRevision !== connectionRevision) return;
+    // `enabled` gates ONLY this history invocation (not listener/mock startup).
+    if (!enabled || registeredRevision !== connectionRevision) return;
     const generation = ++requestGeneration.current;
     const startSequence = liveSequence.current;
     let cancelled = false;
@@ -565,7 +687,15 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
         const replay = liveEvents.current
           .filter((event) => event.sequence > startSequence)
           .map(({ snapshot, timestamp }) => ({ snapshot, timestamp }));
-        if (replay.length > 0) next = reconcileHistoryWithLiveEvents(next, replay);
+        if (replay.length > 0) next = reconcileHistoryWithLiveEvents(next, replay, pruneGraceMsRef.current);
+        const shouldResetScalars = pendingRehydrateReset.current;
+        pendingRehydrateReset.current = false;
+        const resetScalars = shouldResetScalars && replay.length === 0;
+        scalarStore.applyHistory(next, resetScalars);
+        if (subscribeScalarsRef.current && resetScalars) {
+          setLatestCpu(null);
+          setLatestGpu((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+        }
         historyRef.current = next;
         lastBackendTimestamp.current = Math.max(next.timestamps.at(-1) ?? 0, lastBackendTimestamp.current ?? 0);
         setHistory(next);
@@ -574,6 +704,7 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
         // The accepted payload now includes every event recorded so far.
         liveEvents.current = liveEvents.current.filter((event) => event.sequence > liveSequence.current);
       } catch (error) {
+        pendingRehydrateReset.current = false;
         historyRequestError.current = error instanceof SchemaMismatchError ? error.message : String(error);
         syncLoadError();
       }
@@ -582,23 +713,23 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
 
     const rejectHistory = (error: unknown) => {
       if (cancelled || generation !== requestGeneration.current) return;
+      pendingRehydrateReset.current = false;
       console.warn('[useMetrics] get_history failed:', error);
       historyRequestError.current = error instanceof Error ? error.message : String(error);
       syncLoadError();
       setHistoryPending(false);
     };
 
-    let work: Promise<HistoryPayload>;
-    if (isTauri()) {
-      work = invoke<HistoryPayload>('get_history', { windowSecs: windowSeconds });
-    } else {
-      // Pass the selected window, mirroring the Tauri branch's
-      // `invoke('get_history', { windowSecs })`. The mock now answers with an
-      // elapsed-time slice of its own accumulating ring, so the browser lane
-      // exercises the same windowing semantics as production instead of
-      // re-seeding an unrelated series on every request.
-      work = getSimBackend().getHistory(windowSeconds);
-    }
+    const work: Promise<HistoryPayload> = isTauri()
+      ? invoke<HistoryPayload>('get_history', { windowSecs: windowSeconds })
+      : // Pass the selected window, mirroring the Tauri branch's
+        // `invoke('get_history', { windowSecs })`. The mock now answers with an
+        // elapsed-time slice of its own accumulating ring, so the browser lane
+        // exercises the same windowing semantics as production instead of
+        // re-seeding an unrelated series on every request.
+        import('../sim/mockBackend').then(({ getSimBackend }) =>
+          getSimBackend().getHistory(windowSeconds)
+        );
     const request = metricsRequest(work, 'Metrics history request');
     request.promise.then(acceptHistory).catch(rejectHistory);
 
@@ -606,10 +737,13 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
       cancelled = true;
       request.cancel();
     };
-  }, [windowSeconds, connectionRevision, registeredRevision]);
+  }, [enabled, windowSeconds, connectionRevision, registeredRevision, rehydrateRevision, scalarStore]);
 
   useEffect(() => {
     const handleSnapshot = (snap: MetricsSnapshot) => {
+      if (pausedRef.current || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) {
+        return;
+      }
       try {
         assertSchemaVersion(snap?.schema_version, 'MetricsSnapshot');
       } catch (error) {
@@ -637,11 +771,24 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
       syncLoadError();
       const sequence = ++liveSequence.current;
       liveEvents.current = appendLiveEvent(liveEvents.current, { sequence, snapshot: snap, timestamp });
-      setMemGb({ used: snap.mem_used_gb, total: snap.mem_total_gb });
-      setLatestCpu(snap.cpu);
-      setLatestGpu((previous) => mergeLatestGpu(previous, snap.gpus));
+      scalarStore.applySnapshot(snap);
+      if (subscribeScalarsRef.current) {
+        memTotalGbRef.current = snap.mem_total_gb;
+        setMemGb((prev) =>
+          prev.used === snap.mem_used_gb && prev.total === snap.mem_total_gb
+            ? prev
+            : { used: snap.mem_used_gb, total: snap.mem_total_gb }
+        );
+        setLatestCpu(snap.cpu);
+        setLatestGpu((previous) => mergeLatestGpu(previous, snap.gpus));
+      } else if (!Object.is(memTotalGbRef.current, snap.mem_total_gb)) {
+        memTotalGbRef.current = snap.mem_total_gb;
+        setMemGb((prev) =>
+          Object.is(prev.total, snap.mem_total_gb) ? prev : { used: prev.used, total: snap.mem_total_gb }
+        );
+      }
       const base = historyRef.current;
-      const next = appendSnapshotToHistory(base, snap, timestamp);
+      const next = appendSnapshotToHistory(base, snap, timestamp, pruneGraceMsRef.current);
       if (next !== base) {
         // Event callbacks own the authoritative history ref. React may replay
         // state updater functions in StrictMode; mutating this ref inside an
@@ -668,9 +815,7 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
       syncLoadError();
       appliedStatusSequence.current += 1;
       setLifecycle(status);
-      if (status.state === 'healthy') {
-        // Actual recovery proof: transient failure/recovery UI clears here and
-        // only here (never on unrelated metrics-update events).
+      if (status.state === 'healthy' || status.state === 'recovering' || status.state === 'starting') {
         setCollectorError(null);
       }
     };
@@ -688,19 +833,41 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
       const unlistenStatusPromise = listen<CollectorStatus>('collector-status', (event) => {
         if (!bootstrapCancelled) handleCollectorStatus(event.payload);
       });
+      const unlistenPausedPromise = listen<{ paused: boolean }>('monitoring-paused', (event) => {
+        if (!bootstrapCancelled && typeof event.payload?.paused === 'boolean') {
+          handlePausedChange(event.payload.paused);
+        }
+      });
+      const unlistenRestoredPromise = listen('window-restored', () => {
+        if (!bootstrapCancelled && !pausedRef.current) {
+          triggerRehydrate();
+        }
+      });
       const failSubscription = (error: unknown) => {
         if (bootstrapCancelled) return;
         subscriptionError.current = `Live metrics subscription failed: ${error instanceof Error ? error.message : String(error)}`;
         syncLoadError();
       };
       // Report failures immediately even if a sibling registration is slow.
-      for (const registration of [unlistenMetricsPromise, unlistenErrorPromise, unlistenStatusPromise]) {
+      for (const registration of [
+        unlistenMetricsPromise,
+        unlistenErrorPromise,
+        unlistenStatusPromise,
+        unlistenPausedPromise,
+        unlistenRestoredPromise,
+      ]) {
         void registration.catch(failSubscription);
       }
       // Wait for every attempt, including late successful registrations after
       // another rejects. Each successful listener still needs proper cleanup.
       const registration = metricsRequest(
-        Promise.allSettled([unlistenMetricsPromise, unlistenErrorPromise, unlistenStatusPromise]),
+        Promise.allSettled([
+          unlistenMetricsPromise,
+          unlistenErrorPromise,
+          unlistenStatusPromise,
+          unlistenPausedPromise,
+          unlistenRestoredPromise,
+        ]),
         'Live metrics subscription',
       );
       void registration.promise
@@ -743,31 +910,60 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
           console.warn('[useMetrics] get_collector_status failed:', error);
         });
 
+      const pausedFenceAtDispatch = appliedPausedSequence.current;
+      void unlistenPausedPromise
+        .then(() => (bootstrapCancelled ? null : invoke<boolean>('get_monitoring_paused')))
+        .then((initialPaused) => {
+          if (bootstrapCancelled || typeof initialPaused !== 'boolean') return;
+          if (appliedPausedSequence.current !== pausedFenceAtDispatch) return;
+          pausedRef.current = initialPaused;
+          setPausedState(initialPaused);
+        })
+        .catch((error) => {
+          if (bootstrapCancelled) return;
+          console.warn('[useMetrics] get_monitoring_paused failed:', error);
+        });
+
       return () => {
         bootstrapCancelled = true;
         registration.cancel();
         unlistenMetricsPromise.then((unlisten) => unlisten()).catch(() => undefined);
         unlistenErrorPromise.then((unlisten) => unlisten()).catch(() => undefined);
         unlistenStatusPromise.then((unlisten) => unlisten()).catch(() => undefined);
+        unlistenPausedPromise.then((unlisten) => unlisten()).catch(() => undefined);
+        unlistenRestoredPromise.then((unlisten) => unlisten()).catch(() => undefined);
       };
     }
 
-    const backend = getSimBackend();
-    backend.onSnapshot(handleSnapshot);
-    backend.onCollectorError(handleCollectorError);
-    backend.onCollectorStatus(handleCollectorStatus);
-    backend.start();
-    subscriptionError.current = null;
-    syncLoadError();
-    setSubscriptionPending(false);
-    setRegisteredRevision(connectionRevision);
+    let simCancelled = false;
+    let simCleanup: (() => void) | undefined;
+    void import('../sim/mockBackend').then(({ getSimBackend }) => {
+      if (simCancelled) return;
+      const backend = getSimBackend();
+      backend.onSnapshot(handleSnapshot);
+      backend.onCollectorError(handleCollectorError);
+      backend.onCollectorStatus(handleCollectorStatus);
+      backend.onPausedChange(handlePausedChange);
+      pausedRef.current = backend.isPaused;
+      setPausedState(backend.isPaused);
+      backend.start();
+      subscriptionError.current = null;
+      syncLoadError();
+      setSubscriptionPending(false);
+      setRegisteredRevision(connectionRevision);
+      simCleanup = () => {
+        backend.stop();
+        backend.offSnapshot(handleSnapshot);
+        backend.offCollectorError(handleCollectorError);
+        backend.offCollectorStatus(handleCollectorStatus);
+        backend.offPausedChange(handlePausedChange);
+      };
+    });
     return () => {
-      backend.stop();
-      backend.offSnapshot(handleSnapshot);
-      backend.offCollectorError(handleCollectorError);
-      backend.offCollectorStatus(handleCollectorStatus);
+      simCancelled = true;
+      simCleanup?.();
     };
-  }, [connectionRevision]);
+  }, [connectionRevision, handlePausedChange, triggerRehydrate, scalarStore]);
 
   // Heavy windowing pass — recomputed ONLY when the committed history or the
   // selected window changes (1 Hz at most), never on the ~250ms scalar-only
@@ -813,6 +1009,12 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
           newestRecorded: newest,
         };
       }),
+      degradedSensors: history.degraded_sensors ?? EMPTY_STRING_ARRAY,
+      unavailableSensors: history.unavailable_sensors ?? EMPTY_STRING_ARRAY,
+      selfCpuPct: history.self_cpu_pct ?? null,
+      selfRamMb: history.self_ram_mb ?? null,
+      selfWebviewCpuPct: history.self_webview_cpu_pct ?? null,
+      selfWebviewRamMb: history.self_webview_ram_mb ?? null,
     };
   }, [history, windowSeconds]);
 
@@ -838,10 +1040,27 @@ export function useMetrics(windowSeconds: number): UseMetricsResult {
         ...channel,
         latest: latestGpu[channel.key] ?? newestRecorded,
       })),
+      degradedSensors: windowed.degradedSensors,
+      unavailableSensors: windowed.unavailableSensors,
+      selfCpuPct: windowed.selfCpuPct,
+      selfRamMb: windowed.selfRamMb,
+      selfWebviewCpuPct: windowed.selfWebviewCpuPct,
+      selfWebviewRamMb: windowed.selfWebviewRamMb,
       collectorError,
       collectorState: lifecycle?.state ?? null,
     };
   }, [windowed, memGb, latestCpu, latestGpu, collectorError, lifecycle]);
 
-  return { metrics, historyLoadError, lifecycle, retryMetrics, reloadConnection, connectionPending };
+  return {
+    metrics,
+    scalarStore,
+    historyLoadError,
+    lifecycle,
+    retryMetrics,
+    reloadConnection,
+    connectionPending,
+    paused,
+    setPaused,
+    togglePaused,
+  };
 }

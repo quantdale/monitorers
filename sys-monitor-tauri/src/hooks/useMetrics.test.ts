@@ -33,6 +33,12 @@ function baseSnap(timestamp_ms: number, on_tick = true): MetricsSnapshot {
     net_recv_kib_s: 0,
     net_sent_kib_s: 0,
     gpus: [],
+    degraded_sensors: [],
+    unavailable_sensors: [],
+    self_cpu_pct: null,
+    self_ram_mb: null,
+    self_webview_cpu_pct: null,
+    self_webview_ram_mb: null,
   };
 }
 
@@ -225,6 +231,15 @@ describe('mergeDiskHistory', () => {
     expect(result.length).toBe(0);
   });
 
+  it('preserves a ghost disk within a scaled cadence grace window', () => {
+    const stale: DiskHistory[] = [
+      { key: 'C:', values: [10, 20], read_mb_s: 5, write_mb_s: 3, avg_response_ms: 1.5, last_seen_ts: performance.now() - 6000 },
+    ];
+    const result = mergeDiskHistory(stale, [], 4, 21_000);
+    expect(result.length).toBe(1);
+    expect(result[0].values).toEqual([null, 10, 20, null]);
+  });
+
   it('reappearing disk re-aligns its values to the current timestamp length', () => {
     const reappear: DiskHistory[] = [
       { key: 'C:', values: [10, 20], read_mb_s: 5, write_mb_s: 3, avg_response_ms: 1.5, last_seen_ts: performance.now() - 6000 },
@@ -300,6 +315,15 @@ describe('mergeGpuHistory', () => {
       { key: 'gpu-a', name: 'RTX 4050', vendor: 'nvidia', values: [20, 40], temp_c: 55, nvidia: null, last_seen_ts: performance.now() },
     ];
     const result = mergeGpuHistory(ghost, [], 3);
+    expect(result[0].values).toEqual([20, 40, null]);
+  });
+
+  it('preserves a ghost GPU within a scaled cadence grace window', () => {
+    const ghost: GpuHistory[] = [
+      { key: 'gpu-a', name: 'RTX 4050', vendor: 'nvidia', values: [20, 40], temp_c: 55, nvidia: null, last_seen_ts: performance.now() - 6000 },
+    ];
+    const result = mergeGpuHistory(ghost, [], 3, 21_000);
+    expect(result).toHaveLength(1);
     expect(result[0].values).toEqual([20, 40, null]);
   });
 });
@@ -379,6 +403,12 @@ describe('reconcileHistoryWithLiveEvents', () => {
       net_recv: [0],
       net_sent: [0],
       gpus: [],
+      degraded_sensors: [],
+      unavailable_sensors: [],
+      self_cpu_pct: null,
+      self_ram_mb: null,
+      self_webview_cpu_pct: null,
+      self_webview_ram_mb: null,
     };
     const snapshot = {
       schema_version: EXPECTED_SCHEMA_VERSION,
@@ -394,6 +424,12 @@ describe('reconcileHistoryWithLiveEvents', () => {
       net_sent_kib_s: 0,
       gpus: [],
       timestamp_ms: 1_000,
+      degraded_sensors: [],
+      unavailable_sensors: [],
+      self_cpu_pct: null,
+      self_ram_mb: null,
+      self_webview_cpu_pct: null,
+      self_webview_ram_mb: null,
     };
 
     const result = reconcileHistoryWithLiveEvents(payload, [{ snapshot, timestamp: 1_000 }]);
@@ -476,6 +512,12 @@ describe('history growth is gated by on_tick, not by the timestamp', () => {
       net_recv: [0, 0],
       net_sent: [0, 0],
       gpus: [],
+      degraded_sensors: [],
+      unavailable_sensors: [],
+      self_cpu_pct: null,
+      self_ram_mb: null,
+      self_webview_cpu_pct: null,
+      self_webview_ram_mb: null,
     };
     const offTick = { ...baseSnap(3_000, false) };
     const next = appendSnapshotToHistory(base, offTick, 3_000);
@@ -497,6 +539,12 @@ describe('reconcileHistoryWithLiveEvents still compares like with like', () => {
       net_recv: [0, 0],
       net_sent: [0, 0],
       gpus: [],
+      degraded_sensors: [],
+      unavailable_sensors: [],
+      self_cpu_pct: null,
+      self_ram_mb: null,
+      self_webview_cpu_pct: null,
+      self_webview_ram_mb: null,
     };
     // Now that both sides share the backend clock, "covered" is a real
     // comparison: 2_000 is exactly the response tail.
@@ -518,6 +566,12 @@ describe('reconcileHistoryWithLiveEvents still compares like with like', () => {
       net_recv: [0, 0],
       net_sent: [0, 0],
       gpus: [],
+      degraded_sensors: [],
+      unavailable_sensors: [],
+      self_cpu_pct: null,
+      self_ram_mb: null,
+      self_webview_cpu_pct: null,
+      self_webview_ram_mb: null,
     };
     const result = reconcileHistoryWithLiveEvents(payload, [
       { snapshot: baseSnap(3_000, true), timestamp: 3_000 },

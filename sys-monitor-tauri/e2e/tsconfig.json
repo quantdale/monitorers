@@ -5,6 +5,6 @@
     "types": ["node"],
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["./sim/**/*.ts", "./tests/**/*.ts", "../src/sim/**/*.ts", "./playwright.config.ts", "./qualify.playwright.config.ts"],
+  "include": ["./tests/**/*.ts", "../src/sim/mockBackend.ts", "./playwright.config.ts"],
   "exclude": []
 }

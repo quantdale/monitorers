@@ -25,7 +25,7 @@ for (const mode of ['default', 'tile', 'list'] satisfies ViewMode[]) {
         cpu_temp_c: 65, mem: [10, 20], mem_used_gb: 128, mem_total_gb: 1024,
         net_recv: [1, 999900000], net_sent: [1, 12340000],
         disks: [{ key: 'C:', values: [1, 99], read_mb_s: 123456.7, write_mb_s: 123456.7, avg_response_ms: 12345 }],
-        gpus: [], collectorError: null, collectorState: null,
+        gpus: [], degradedSensors: [], unavailableSensors: [], selfCpuPct: null, selfRamMb: null, selfWebviewCpuPct: null, selfWebviewRamMb: null, collectorError: null, collectorState: null,
       };
       ReactDOM.createRoot(fixture).render(React.createElement(React.Fragment, null,
         ...['cpu', 'disk_C:', 'network'].map((id) => renderCardContent({

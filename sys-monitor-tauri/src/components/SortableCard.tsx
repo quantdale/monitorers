@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { MetricCard } from './MetricCard';
@@ -29,7 +30,7 @@ interface Props {
 
 /** dnd-kit owns the sortable transform; entrance decoration is opacity-only.
  * Keyboard scroll/drop timing is handled separately by useCardSensors. */
-export function SortableCard(props: Props) {
+export const SortableCard = memo(function SortableCard(props: Props) {
   const { index = 0, ...cardProps } = props;
   const {
     attributes,
@@ -41,6 +42,7 @@ export function SortableCard(props: Props) {
   } = useSortable({ id: props.id });
 
   const delayMs = Math.round(staggerDelay(index) * 1000);
+  const dragHandleProps = useMemo(() => ({ attributes, listeners }), [attributes, listeners]);
 
   return (
     <div
@@ -61,8 +63,8 @@ export function SortableCard(props: Props) {
       <MetricCard
         {...cardProps}
         isDragging={isDragging}
-        dragHandleProps={{ attributes, listeners }}
+        dragHandleProps={dragHandleProps}
       />
     </div>
   );
-}
+});

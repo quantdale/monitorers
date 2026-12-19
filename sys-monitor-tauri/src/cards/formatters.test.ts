@@ -40,7 +40,17 @@ describe('finite-safe metric formatters', () => {
     expect(formatMegabytes(2048)).toBe('2048');
     expect(formatMegahertz(1600.4)).toBe('1600 MHz');
     expect(formatMegahertz(Number.NaN)).toBe('—');
-    expect(formatResponseMs(0)).toBe('Avg: —');
+    expect(formatResponseMs(0)).toBe('Avg: 0.0 ms');
+    expect(formatResponseMs(null)).toBe('Avg: —');
+    expect(formatResponseMs(-1)).toBe('Avg: —');
+  });
+
+  it('formats throughput using binary 1024 divisors', () => {
+    expect(formatThroughput(0)).toBe('0 KiB/s');
+    expect(formatThroughput(512)).toBe('512 KiB/s');
+    expect(formatThroughput(1024)).toBe('1.0 MiB/s');
+    expect(formatThroughput(1536)).toBe('1.5 MiB/s');
+    expect(formatThroughput(1024 * 1024)).toBe('1.0 GiB/s');
   });
 });
 

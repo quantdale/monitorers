@@ -9,9 +9,9 @@ import {
 
 export function formatThroughput(kb: number | null | undefined): string {
   if (kb == null || !Number.isFinite(kb) || kb < 0) return '—';
-  if (kb >= 1000 * 1000) return `${(kb / 1e6).toFixed(1)} GB/s`;
-  if (kb >= 1000) return `${(kb / 1000).toFixed(1)} MB/s`;
-  return `${kb.toFixed(0)} KB/s`;
+  if (kb >= 1024 * 1024) return `${(kb / (1024 * 1024)).toFixed(1)} GiB/s`;
+  if (kb >= 1024) return `${(kb / 1024).toFixed(1)} MiB/s`;
+  return `${kb.toFixed(0)} KiB/s`;
 }
 
 export function formatPercent(v: number | null | undefined): string {
@@ -77,7 +77,7 @@ export function formatMegahertz(value: number | null | undefined): string {
 }
 
 export function formatResponseMs(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms) || ms <= 0) return 'Avg: —';
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return 'Avg: —';
   if (ms < 10) return `Avg: ${ms.toFixed(1)} ms`;
   return `Avg: ${Math.round(ms)} ms`;
 }

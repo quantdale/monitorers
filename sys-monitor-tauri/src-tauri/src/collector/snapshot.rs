@@ -10,7 +10,7 @@ use crate::state::HistoryStore;
 
 /// Bump in lockstep with `EXPECTED_SCHEMA_VERSION` in the frontend
 /// (`src/hooks/useMetrics.ts`) when `MetricsSnapshot`'s shape changes.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 9;
 
 /// Every 4th tick is a full poll (fresh CPU/mem/net/disk/GPU I/O, history committed).
 /// The other 3 ticks are registry-only (CPU + GPU scalar refresh, no history write).
@@ -55,6 +55,12 @@ pub struct MetricsSnapshot {
     pub net_recv_kib_s: f64,
     pub net_sent_kib_s: f64,
     pub gpus: Vec<GpuSnapshot>,
+    pub degraded_sensors: Vec<String>,
+    pub unavailable_sensors: Vec<String>,
+    pub self_cpu_pct: Option<f64>,
+    pub self_ram_mb: Option<f64>,
+    pub self_webview_cpu_pct: Option<f64>,
+    pub self_webview_ram_mb: Option<f64>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -98,6 +104,12 @@ pub struct HistoryPayload {
     pub net_recv: Vec<f64>,
     pub net_sent: Vec<f64>,
     pub gpus: Vec<GpuHistory>,
+    pub degraded_sensors: Vec<String>,
+    pub unavailable_sensors: Vec<String>,
+    pub self_cpu_pct: Option<f64>,
+    pub self_ram_mb: Option<f64>,
+    pub self_webview_cpu_pct: Option<f64>,
+    pub self_webview_ram_mb: Option<f64>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -212,16 +224,78 @@ pub fn clamp_window_secs(window_secs: u64) -> u64 {
 
 // ── SHARED PAYLOAD PROJECTION HELPERS ────────────────────────────────────────
 
-/// Map a GPU display name to the lowercase vendor tag carried in IPC payloads.
-/// Single source shared by the snapshot and history builders so the two
-/// payloads can never disagree about a card's vendor.
-fn vendor_tag(name: &str) -> &'static str {
-    match classify_gpu(name).0 {
+/// Map a `GpuVendor` to the lowercase vendor tag carried in IPC payloads.
+fn vendor_to_tag(vendor: &GpuVendor) -> &'static str {
+    match vendor {
         GpuVendor::Nvidia => "nvidia",
         GpuVendor::Intel => "intel",
         GpuVendor::Amd => "amd",
         GpuVendor::Unknown => "unknown",
     }
+}
+
+/// Map a GPU key/display name to the lowercase vendor tag carried in IPC payloads.
+/// Prefers the DXGI-resolved `GpuVendor` in `HistoryStore::gpu_vendors`, falling
+/// back to `classify_gpu(name).0` only when no resolved vendor is recorded.
+fn gpu_vendor_tag(s: &HistoryStore, key: &str, name: &str) -> &'static str {
+    if let Some(vendor) = s.gpu_vendors.get(key) {
+        vendor_to_tag(vendor)
+    } else {
+        vendor_to_tag(&classify_gpu(name).0)
+    }
+}
+
+/// Domain health signals distilled into operational `degraded_sensors` and
+/// expected user-mode `unavailable_sensors` tags.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DegradedSensorInputs {
+    pub pdh_ok: bool,
+    pub gpu_read_failed: bool,
+    pub disk_read_failed: bool,
+    pub wmi_connected: bool,
+    pub wmi_exhausted: bool,
+    pub cpu_temp_available: bool,
+    pub has_nvidia_gpu: bool,
+    pub nvidia_standby: bool,
+    pub nvml_expected_unavailable: bool,
+    pub nvml_runtime_error: bool,
+}
+
+/// Compute sorted, deduplicated `(degraded_sensors, unavailable_sensors)` lists.
+pub fn compute_sensor_health(inputs: &DegradedSensorInputs) -> (Vec<String>, Vec<String>) {
+    let mut degraded = Vec::new();
+    if !inputs.pdh_ok {
+        degraded.push("pdh_query".to_string());
+    }
+    if inputs.gpu_read_failed {
+        degraded.push("gpu_pdh".to_string());
+    }
+    if inputs.disk_read_failed {
+        degraded.push("disk_pdh".to_string());
+    }
+    if inputs.wmi_exhausted {
+        degraded.push("wmi_enrichment".to_string());
+    }
+    if inputs.has_nvidia_gpu && inputs.nvml_runtime_error {
+        degraded.push("nvml".to_string());
+    }
+    degraded.sort();
+    degraded.dedup();
+
+    let mut unavailable = Vec::new();
+    if (inputs.wmi_connected || inputs.wmi_exhausted) && !inputs.cpu_temp_available {
+        unavailable.push("cpu_temp".to_string());
+    }
+    if inputs.has_nvidia_gpu && inputs.nvidia_standby {
+        unavailable.push("nvidia_standby".to_string());
+    }
+    if inputs.has_nvidia_gpu && inputs.nvml_expected_unavailable {
+        unavailable.push("nvml_unavailable".to_string());
+    }
+    unavailable.sort();
+    unavailable.dedup();
+
+    (degraded, unavailable)
 }
 
 /// Project stored Nvidia enrichment into its IPC shape. Shared by the snapshot
@@ -260,32 +334,11 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
         })
         .collect();
 
-    // Vendor classification without per-tick allocation churn: this runs on
-    // every 250ms tick under the history lock, so the previous
-    // HashMap<String, String> (two heap allocations per distinct GPU name,
-    // plus a cloned vendor String per entry) is replaced by a stack-friendly
-    // linear scan over (&str, &'static str). GPU counts are single digits;
-    // the scan wins on both allocations and total work.
-    let mut vendor_cache: Vec<(&str, &'static str)> = Vec::new();
-    for (_, name, _) in &s.gpu_entries {
-        let tag = vendor_tag(name);
-        if !vendor_cache
-            .iter()
-            .any(|(cached_name, cached_tag)| *cached_name == name.as_str() && *cached_tag == tag)
-        {
-            vendor_cache.push((name.as_str(), tag));
-        }
-    }
     let gpus = s
         .gpu_entries
         .iter()
         .map(|(key, name, hist)| {
-            let vendor = vendor_cache
-                .iter()
-                .find(|(cached_name, _)| *cached_name == name.as_str())
-                .map(|(_, tag)| *tag)
-                .unwrap_or("unknown")
-                .to_string();
+            let vendor = gpu_vendor_tag(s, key, name).to_string();
             let nvidia = s.nvidia_telemetry.get(key).map(telemetry_snapshot);
             let temp_c = nvidia.as_ref().and_then(|telemetry| telemetry.temp_c);
             GpuSnapshot {
@@ -320,6 +373,12 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
         net_recv_kib_s: s.net_recv_history.back().copied().unwrap_or(0.0),
         net_sent_kib_s: s.net_sent_history.back().copied().unwrap_or(0.0),
         gpus,
+        degraded_sensors: s.degraded_sensors.clone(),
+        unavailable_sensors: s.unavailable_sensors.clone(),
+        self_cpu_pct: s.self_cpu_pct,
+        self_ram_mb: s.self_ram_mb,
+        self_webview_cpu_pct: s.self_webview_cpu_pct,
+        self_webview_ram_mb: s.self_webview_ram_mb,
     }
 }
 
@@ -361,13 +420,19 @@ pub fn build_history_payload(s: &HistoryStore, window_secs: u64) -> HistoryPaylo
                 GpuHistory {
                     key: key.clone(),
                     name: name.clone(),
-                    vendor: vendor_tag(name).to_string(),
+                    vendor: gpu_vendor_tag(s, key, name).to_string(),
                     values: slice_aligned_history(hist, &s.timestamps, window_secs),
                     temp_c: nvidia.as_ref().and_then(|telemetry| telemetry.temp_c),
                     nvidia,
                 }
             })
             .collect(),
+        degraded_sensors: s.degraded_sensors.clone(),
+        unavailable_sensors: s.unavailable_sensors.clone(),
+        self_cpu_pct: s.self_cpu_pct,
+        self_ram_mb: s.self_ram_mb,
+        self_webview_cpu_pct: s.self_webview_cpu_pct,
+        self_webview_ram_mb: s.self_webview_ram_mb,
     }
 }
 #[cfg(test)]
@@ -778,15 +843,131 @@ mod tests {
         );
     }
 
-    // --- vendor_tag (shared by both payload builders) ---
+    // --- gpu_vendor_tag (shared by both payload builders) ---
 
     #[test]
     fn test_vendor_tag_maps_display_names_to_payload_tags() {
-        assert_eq!(vendor_tag("GeForce RTX 4070"), "nvidia");
-        assert_eq!(vendor_tag("Radeon RX 6700 XT"), "amd");
-        assert_eq!(vendor_tag("Iris Xe Graphics"), "intel");
-        assert_eq!(vendor_tag("Mystery Adapter"), "unknown");
-        assert_eq!(vendor_tag(""), "unknown");
+        let mut s = HistoryStore::new("test");
+        assert_eq!(gpu_vendor_tag(&s, "g0", "GeForce RTX 4070"), "nvidia");
+        assert_eq!(gpu_vendor_tag(&s, "g1", "Radeon RX 6700 XT"), "amd");
+        assert_eq!(gpu_vendor_tag(&s, "g2", "Iris Xe Graphics"), "intel");
+        assert_eq!(gpu_vendor_tag(&s, "g3", "Mystery Adapter"), "unknown");
+        assert_eq!(gpu_vendor_tag(&s, "g4", ""), "unknown");
+
+        // Resolved DXGI PCI VendorId in gpu_vendors overrides stripped-name fallback
+        s.gpu_vendors.insert("a100".to_string(), GpuVendor::Nvidia);
+        s.gpu_vendors.insert("firepro".to_string(), GpuVendor::Amd);
+        s.gpu_vendors.insert("igpu".to_string(), GpuVendor::Intel);
+        assert_eq!(gpu_vendor_tag(&s, "a100", "A100"), "nvidia");
+        assert_eq!(gpu_vendor_tag(&s, "firepro", "FirePro W7100"), "amd");
+        assert_eq!(gpu_vendor_tag(&s, "igpu", "Graphics"), "intel");
+    }
+
+    #[test]
+    fn test_schema_v9_fields_projected_in_snapshot_and_history() {
+        assert_eq!(SCHEMA_VERSION, 9);
+        let mut s = HistoryStore::new("test");
+        s.degraded_sensors = vec!["nvml".to_string()];
+        s.unavailable_sensors = vec!["cpu_temp".to_string(), "nvidia_standby".to_string()];
+        s.self_cpu_pct = Some(1.25);
+        s.self_ram_mb = Some(48.5);
+        s.self_webview_cpu_pct = Some(0.75);
+        s.self_webview_ram_mb = Some(120.5);
+        s.gpu_vendors.insert("gpu0".to_string(), GpuVendor::Nvidia);
+        s.gpu_entries.push((
+            "gpu0".to_string(),
+            "A100".to_string(),
+            VecDeque::from([Some(10.0)]),
+        ));
+
+        let snap = build_snapshot(&s, true, 1_700_000_000_000);
+        assert_eq!(snap.schema_version, 9);
+        assert_eq!(snap.degraded_sensors, vec!["nvml"]);
+        assert_eq!(snap.unavailable_sensors, vec!["cpu_temp", "nvidia_standby"]);
+        assert_eq!(snap.self_cpu_pct, Some(1.25));
+        assert_eq!(snap.self_ram_mb, Some(48.5));
+        assert_eq!(snap.self_webview_cpu_pct, Some(0.75));
+        assert_eq!(snap.self_webview_ram_mb, Some(120.5));
+        assert_eq!(snap.gpus[0].vendor, "nvidia");
+
+        let history = build_history_payload(&s, 10);
+        assert_eq!(history.schema_version, 9);
+        assert_eq!(history.degraded_sensors, vec!["nvml"]);
+        assert_eq!(
+            history.unavailable_sensors,
+            vec!["cpu_temp", "nvidia_standby"]
+        );
+        assert_eq!(history.self_cpu_pct, Some(1.25));
+        assert_eq!(history.self_ram_mb, Some(48.5));
+        assert_eq!(history.self_webview_cpu_pct, Some(0.75));
+        assert_eq!(history.self_webview_ram_mb, Some(120.5));
+        assert_eq!(history.gpus[0].vendor, "nvidia");
+    }
+
+    #[test]
+    fn test_compute_sensor_health_separates_unavailable_from_degraded() {
+        // Healthy host before WMI finishes connecting: cpu_temp must NOT emit yet.
+        let healthy_pre_wmi = DegradedSensorInputs {
+            pdh_ok: true,
+            gpu_read_failed: false,
+            disk_read_failed: false,
+            wmi_connected: false,
+            wmi_exhausted: false,
+            cpu_temp_available: false,
+            has_nvidia_gpu: false,
+            nvidia_standby: true,
+            nvml_expected_unavailable: true,
+            nvml_runtime_error: false,
+        };
+        assert_eq!(
+            compute_sensor_health(&healthy_pre_wmi),
+            (Vec::<String>::new(), Vec::<String>::new())
+        );
+
+        // User-mode laptop with WMI connected (no thermal zone) + parked RTX 4050:
+        // degraded_sensors MUST stay empty (pill stays green Live), while
+        // unavailable_sensors records cpu_temp & nvidia_standby calmly.
+        let healthy_laptop = DegradedSensorInputs {
+            wmi_connected: true,
+            has_nvidia_gpu: true,
+            nvidia_standby: true,
+            nvml_expected_unavailable: false,
+            ..healthy_pre_wmi
+        };
+        assert_eq!(
+            compute_sensor_health(&healthy_laptop),
+            (
+                Vec::<String>::new(),
+                vec!["cpu_temp".to_string(), "nvidia_standby".to_string()]
+            )
+        );
+
+        // Operational failures + expected unavailable tags -> separated cleanly.
+        let all_degraded = DegradedSensorInputs {
+            pdh_ok: false,
+            gpu_read_failed: true,
+            disk_read_failed: true,
+            wmi_connected: false,
+            wmi_exhausted: true,
+            cpu_temp_available: false,
+            has_nvidia_gpu: true,
+            nvidia_standby: false,
+            nvml_expected_unavailable: true,
+            nvml_runtime_error: true,
+        };
+        assert_eq!(
+            compute_sensor_health(&all_degraded),
+            (
+                vec![
+                    "disk_pdh".to_string(),
+                    "gpu_pdh".to_string(),
+                    "nvml".to_string(),
+                    "pdh_query".to_string(),
+                    "wmi_enrichment".to_string(),
+                ],
+                vec!["cpu_temp".to_string(), "nvml_unavailable".to_string()],
+            )
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import React, { act } from 'react';
+import React, { act, type ReactElement } from 'react';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { DndContext } from '@dnd-kit/core';
@@ -22,9 +22,15 @@ function sliced(overrides: Partial<SlicedHistory> = {}): SlicedHistory {
     mem_used_gb: 8.4,
     mem_total_gb: 16,
     disks: [],
-    net_recv: [0, 1200],
+    net_recv: [0, 1229],
     net_sent: [0, 500],
     gpus: [],
+    degradedSensors: [],
+    unavailableSensors: [],
+    selfCpuPct: 0.4,
+    selfRamMb: 48,
+    selfWebviewCpuPct: null,
+    selfWebviewRamMb: null,
     collectorError: null,
     collectorState: null,
     ...overrides,
@@ -53,11 +59,12 @@ describe('renderCardContent', () => {
     return container;
   }
 
-  it('cpu card — title, live %, temperature badge', async () => {
+  it('cpu card — title, subtitle, live %, temperature badge', async () => {
     const c = await mount(
       renderCardContent({ id: 'cpu', metrics: sliced(), viewMode: 'default', hasNvidiaData: false })
     );
     expect(c.textContent).toContain('Intel Core i7');
+    expect(c.textContent).toContain('Logical % across cores');
     expect(c.textContent).toContain('12.3%');
     expect(c.textContent).toContain('52 °C');
   });
@@ -122,10 +129,10 @@ describe('renderCardContent', () => {
     );
     expect(c.textContent).toContain('Network');
     expect(c.textContent).toContain('Down');
-    expect(c.textContent).toContain('1.2 MB/s');
-    expect(c.textContent).toContain('↓ 1.2 MB/s');
-    expect(c.textContent).toContain('↑ 500 KB/s');
-    expect(c.textContent).toContain('Peak down 1.2 MB/s, peak up 500 KB/s');
+    expect(c.textContent).toContain('1.2 MiB/s');
+    expect(c.textContent).toContain('↓ 1.2 MiB/s');
+    expect(c.textContent).toContain('↑ 500 KiB/s');
+    expect(c.textContent).toContain('Peak down 1.2 MiB/s, peak up 500 KiB/s');
   });
 
   it('disk card shows the profile model without replacing the stable key', async () => {
@@ -188,7 +195,7 @@ describe('renderCardContent', () => {
         id: 'network', metrics: sliced({ net_recv: [], net_sent: [] }),
         viewMode, hasNvidiaData: false,
       }));
-      expect(c.textContent).not.toContain('0 KB/s');
+      expect(c.textContent).not.toContain('0 KiB/s');
       expect(c.textContent).toContain('↓ —');
       expect(c.textContent).toContain('↑ —');
     });
@@ -213,5 +220,30 @@ describe('renderCardContent', () => {
 
   it('gpu id not in current metrics → null', () => {
     expect(renderCardContent({ id: 'gpu_missing', metrics: sliced(), viewMode: 'default', hasNvidiaData: false })).toBeNull();
+  });
+
+  it('skips re-rendering unaffected domain cards on 250 ms CPU scalar ticks', () => {
+    const REACT_MEMO_TYPE = Symbol.for('react.memo');
+    const base = sliced({
+      disks: [{ key: 'C:', values: [10, 42], read_mb_s: 10, write_mb_s: 5, avg_response_ms: 3.2 }],
+      gpus: [{ key: 'gpu-a', name: 'RTX 4050', vendor: 'nvidia', values: [40, 45], temp_c: 65, nvidia: null, latest: 45 }],
+    });
+    const next: SlicedHistory = {
+      ...base,
+      latestCpu: 66.6,
+      gpus: base.gpus.map((g) => ({ ...g })),
+    };
+
+    for (const id of ['cpu', 'memory', 'disk_C:', 'network', 'gpu_gpu-a'] as const) {
+      const a = renderCardContent({ id, metrics: base, viewMode: 'default', hasNvidiaData: false }) as ReactElement<Record<string, unknown>>;
+      const b = renderCardContent({ id, metrics: next, viewMode: 'default', hasNvidiaData: false }) as ReactElement<Record<string, unknown>>;
+      expect((a.type as { $$typeof?: symbol }).$$typeof).toBe(REACT_MEMO_TYPE);
+      const allPropsIdentical = Object.keys(a.props).every((k) => Object.is(a.props[k], b.props[k]));
+      if (id === 'cpu') {
+        expect(allPropsIdentical).toBe(false);
+      } else {
+        expect(allPropsIdentical).toBe(true);
+      }
+    }
   });
 });

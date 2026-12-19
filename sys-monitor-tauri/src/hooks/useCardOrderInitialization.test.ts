@@ -19,6 +19,12 @@ const metrics: SlicedHistory = {
   net_recv: [1],
   net_sent: [1],
   gpus: [],
+  degradedSensors: [],
+  unavailableSensors: [],
+  selfCpuPct: null,
+  selfRamMb: null,
+  selfWebviewCpuPct: null,
+  selfWebviewRamMb: null,
   collectorError: null,
   collectorState: null,
 };

@@ -9,7 +9,10 @@
 //! exactly one binary — multiple bins corrupt Tauri bundling — so build it
 //! first: `cargo build --example cadence_probe`.
 
+use std::os::windows::process::CommandExt;
 use sys_monitor_tauri::cadence::{check_records, parse_jsonl};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn probe_exe() -> std::path::PathBuf {
     let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
@@ -30,6 +33,7 @@ fn probe_exe() -> std::path::PathBuf {
 fn cadence_real_hardware() {
     let probe = probe_exe();
     let output = std::process::Command::new(&probe)
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("--secs")
         .arg("90")
         .output()

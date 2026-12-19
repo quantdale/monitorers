@@ -1,8 +1,8 @@
 // ── SENSOR PROVIDER TRAIT & REGISTRY ──────────────────────────────────────────
-// Per-provider poll intervals; registry schedules providers by elapsed time.
+// ARC-003: Off-tick (250 ms) registry polling refreshes CPU & GPU live scalars
+// without committing history; full ticks (1 Hz, every 4th tick) run the full
+// CPU/memory/disk/network/GPU poll and commit history ring entries.
 
-#[cfg(all(feature = "nvapi", not(feature = "nvml")))]
-use crate::collector::query_nvidia_gpu_temp;
 use crate::collector::{self, query_cpu_temp_cached, query_gpu_utilization_pdh};
 use crate::state::{CollectorState, HistoryStore, RawPoll};
 use std::sync::OnceLock;
@@ -40,11 +40,6 @@ impl SensorProvider for CpuSensorProvider {
         state.system.refresh_cpu_usage();
         let cpu_usage = state.system.global_cpu_usage().clamp(0.0, 100.0_f32) as f64;
         let cpu_temp_c = query_cpu_temp_cached(&mut state.cpu_temp_cache, wmi_con);
-        if cpu_temp_c.is_none() {
-            state.cpu_temp_error_lock.get_or_init(|| {
-                eprintln!("[Thermal] CPU temperature unavailable (Win32_PerfFormattedData_Counters_ThermalZoneInformation not present or empty).");
-            });
-        }
         RawPoll {
             cpu_usage,
             cpu_temp_c,
@@ -78,37 +73,15 @@ impl SensorProvider for GpuSensorProvider {
         let pdh_ok = collector::collect_pdh(state);
         let gpu_updates = query_gpu_utilization_pdh(
             &state.pdh,
-            &state.gpu_error_lock,
+            &state.gpu_unknown_vendor_lock,
+            &state.gpu_dxgi_error_lock,
             &mut state.gpu_adapters,
             &mut state.gpu_adapters_last_refresh,
         );
         let gpu_read_failed = gpu_updates.is_none();
         let gpu_updates = gpu_updates.unwrap_or_default();
 
-        #[cfg(feature = "nvml")]
-        let nvidia_telemetry = if state.nvidia_enrichment_due() {
-            let readings = state
-                .nvml
-                .as_ref()
-                .map(collector::nvidia::query_nvml)
-                .unwrap_or_default();
-            state.mark_nvidia_enrichment();
-            Some(collector::nvidia::reconcile_nvml_readings(
-                &gpu_updates,
-                &readings,
-            ))
-        } else {
-            None
-        };
-
-        #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
-        let nvidia_telemetry = collector::nvidia::nvapi_telemetry_for(
-            &gpu_updates,
-            query_nvidia_gpu_temp(state.nvapi_initialized),
-        );
-
-        #[cfg(not(any(feature = "nvml", feature = "nvapi")))]
-        let nvidia_telemetry = None;
+        let nvidia_telemetry = collector::poll_nvidia_telemetry(state, &gpu_updates, false);
 
         RawPoll {
             gpu_updates,
@@ -178,6 +151,11 @@ impl SensorRegistry {
     /// True when no providers are registered.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Names of registered providers in registration order.
+    pub fn provider_names(&self) -> Vec<&'static str> {
+        self.entries.iter().map(|e| e.provider.name()).collect()
     }
 
     /// Poll every provider whose interval has elapsed, decided against ONE

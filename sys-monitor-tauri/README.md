@@ -1,164 +1,84 @@
 # System Monitor (Tauri)
 
-Desktop system monitor built with **Tauri 2** (Rust backend) and **React + TypeScript** (Vite) frontend. Shows CPU, memory, disk, network, and GPU metrics with live charts.
+Windows desktop system monitor built with **Tauri 2** (Rust backend) and **React + TypeScript** (Vite + Recharts frontend). Monitors CPU, memory, GPU, disk, network, and self-overhead with live charts and background 1 Hz history.
 
 ---
 
 ## Prerequisites
 
-- **Node.js 24.15 or newer in the 24.x line** (matching CI and jsdom's engine floor). `.nvmrc` records the minimum supported local version.
+- **Windows 10/11** with WebView2 Runtime
+- **Node.js 24.15+**
 - **Rust** ([rustup](https://rustup.rs))
-- **Windows:** WebView2 (usually already installed on Windows 10/11)
-- **Tauri CLI** is installed as a dev dependency; no global install needed.
-
----
 
 ## Installation
 
-From the project root (`sys-monitor-tauri`):
+From `sys-monitor-tauri/`:
 
 ```bash
 npm install
 ```
 
+For daily local desktop runs, use `..\start-local.ps1` from the repo root (installs to `%LOCALAPPDATA%\Monitorers\sys-monitor-tauri.exe` so `target\release\` is never locked).
+
 ---
 
 ## Commands
 
-All commands below are run from **`sys-monitor-tauri`** unless stated otherwise.
+All commands below run from **`sys-monitor-tauri/`** unless stated otherwise.
 
-### Run the app (development)
-
-Starts the Vite dev server and opens the Tauri desktop window with live metrics:
+### Development & Build
 
 ```bash
-npm run tauri dev
+npm run tauri -- dev                 # Full Tauri desktop app (Vite on 127.0.0.1:1420 + Rust)
+npm run dev                          # Browser-only mock UI at http://127.0.0.1:1420 (strict port)
+npm run build                        # Type-check and bundle React frontend into dist/
+npm run preview                      # Preview built frontend locally
+npm run tauri -- build --no-bundle   # Release executable at src-tauri\target\release\sys-monitor-tauri.exe
 ```
 
-### Build the app (production)
-
-Builds the frontend and Rust backend. A build does not launch the app:
+### Verification & Testing
 
 ```bash
-npm run tauri build
+npm run check                        # Fast gate: version parity, dead-code scan, typecheck, lint, unit tests, build, Rust fmt/test/clippy
+npm run typecheck                    # tsc --noEmit
+npm run typecheck:test               # tsc -p tsconfig.test.json --noEmit
+npm run typecheck:e2e                # tsc -p e2e/tsconfig.json --noEmit
+npm run lint                         # oxlint src e2e
+npm test -- --run                    # Vitest unit/component suite
+npm run e2e                          # Playwright UI tests against Vite mock harness (http://127.0.0.1:1420)
+node scripts/verify.mjs full         # fast + e2e + tauri build --no-bundle
 ```
 
-Run the built binary directly when the build completes:
-
-- **Windows:** `src-tauri\target\release\sys-monitor-tauri.exe`
-- Installer (if configured): `src-tauri\target\release\bundle\`
-
-### Frontend only (browser, mock data)
-
-Run the React app in the browser with mock metrics (no Rust backend):
+### Rust Backend & Hardware Probes (`src-tauri/`)
 
 ```bash
-npm run dev
-```
-
-Then open the URL shown (`http://127.0.0.1:5180`, strict port).
-
-### Build frontend only
-
-Type-check and bundle the React app (no Tauri window):
-
-```bash
-npm run build
-```
-
-Output: `dist/`
-
-### Preview frontend build
-
-Serve the built frontend locally:
-
-```bash
-npm run preview
-```
-
-### Rust tests
-
-Run the backend unit tests from the Tauri crate directory:
-
-```bash
-cd src-tauri
+cargo fmt -- --check
 cargo test
+cargo clippy --all-targets --all-features -- -D warnings
+cargo run --example adapter_probe
+cargo run --example startup_probe
+cargo run --example cadence_probe -- --secs 90 --check -
+cargo test --ignored cadence_real_hardware
 ```
-
-Or from repo root:
-
-```bash
-cd sys-monitor-tauri/src-tauri && cargo test
-```
-
-### Other Tauri CLI commands
-
-- **Tauri dev:** `npm run tauri dev`
-- **Tauri build:** `npm run tauri build`
-- **Tauri info:** `npm run tauri info` (versions, environment)
-
-### Verification gates
-
-The canonical gates are shared by local development and CI:
-
-```bash
-npm run verify:fast       # frontend + Rust checks, including audits
-npm run verify:full       # fast checks + E2E + mock simulation + Tauri executable
-npm run verify:version    # package/Cargo/Tauri release-version consistency
-npm run verify:tauri      # build a fresh exe (also built by verify:full)
-npm run verify:packaged   # drive that BUILT exe via CDP; does not rebuild it:
-                         # real IPC history, live collector data, per-run isolated
-                         # settings store, clean exit, no orphan processes
-```
-
-The MSI/NSIS installer build runs automatically for version tags and manual
-workflow dispatch. `.github/workflows/release-qualification.yml` (dispatch/tag
-too) additionally qualifies each installer on a clean Windows runner — silent
-install, registry-verified product/version identity, smoke test of the
-**installed** executable, silent uninstall with removal assertions — and uploads
-installers plus a hashed `release-manifest.json` (version, commit, sizes,
-SHA-256, signing status, qualification result). Installers are unsigned: no code
-signing certificate exists for this project.
-
-The backend is Windows-only; frontend tests and builds can run elsewhere.
 
 ---
 
-## Project layout
+## Project Layout
 
 | Path | Description |
 |------|-------------|
-| `src/` | React frontend (App, components, hooks, types) |
-| `src-tauri/` | Rust backend (Tauri app, collector, state, main) |
-| `src-tauri/src/` | Rust source (`main.rs`, `lib.rs`, `state.rs`, `cadence.rs`, `sensor.rs`, `hardware.rs`, `pdh.rs`, `collector/`) |
-| `dist/` | Built frontend (after `npm run build`) |
-| `src-tauri/target/release/` | Built binary and bundle after `npm run tauri build` |
+| `src/` | React frontend (`App.tsx`, `components/`, `hooks/`, `cards/`, `types/`, `sim/mockBackend.ts`) |
+| `src-tauri/` | Rust backend (`main.rs`, `lib.rs`, `state.rs`, `cadence.rs`, `sensor.rs`, `hardware.rs`, `pdh.rs`, `collector/`) |
+| `e2e/` | Playwright browser harness and UI test specs |
+| `scripts/` | Verification (`verify.mjs`), version parity (`check-version.mjs`), dead-code scan (`check-dead-code.mjs`) |
+| `dist/` | Built frontend bundle (`npm run build`) |
+| `src-tauri/target/release/` | Built release binary (`npm run tauri -- build --no-bundle`) |
 
 ---
 
-## Notes
+## Architecture Notes
 
-- **Collector recovery:** Collection runs as supervised sessions. A panic ends
-  one session; bounded automatic recovery replaces it (staged backoff, healthy-
-  period streak reset) and an exhausted budget surfaces a persistent failure
-  state with a working Retry metrics control — no application restart needed.
-  History survives sessions; downtime stays a truthful timestamp gap, and rate
-  counters are re-baselined so recovery introduces neither fabricated zeros nor
-  spikes.
-- **CPU name:** The app uses sysinfo for the processor name. Optional WMI
-  enrichment may be unavailable without hiding core metrics.
-- **Metrics:** Live scalars refresh at roughly 250ms and history commits on
-  full ticks at the intended 1Hz cadence. History windows use recorded
-  timestamps, not assumed sample counts.
-- **Missing data:** A disk or GPU discovered after startup has a genuine chart
-  gap before its first observation; missing is never rendered as numeric zero.
-- **Hardware identity:** Dashboard, sidebar, persisted layout, and GPU
-  telemetry use stable hardware keys; display names are presentation-only.
-  GPU captions are joined to PDH counters by exact DXGI adapter LUID, with
-  known software renderers excluded. Metadata refreshes every ten seconds;
-  transient failures retain the last catalog. Both LUID halves are preserved,
-  and unique legacy low-half layout aliases migrate without resetting order
-  or hidden cards. LUIDs can change across Windows reboots.
-- **Disk temperature:** No reliable per-disk temperature provider is enabled,
-  so the dashboard does not display an unsupported temperature badge.
-- **Platform:** The collector uses Windows-specific APIs (PDH, WMI); the app is intended for Windows.
+- **Collector supervision:** Collection runs in supervised sessions with bounded recovery and explicit retry; history survives recovery while downtime stays a truthful timestamp gap.
+- **Cadence & history:** Live CPU/GPU scalars refresh at ~250 ms; `HistoryStore` commits full ticks at 1 Hz using a single monotonic clock. Pausing (`Space` or tray) suspends polling and re-baselines rate counters on resume.
+- **Desktop lifecycle:** Single-instance window restoration, persisted window state, and system tray (`Open Monitorers`, `Pause Stream`/`Resume Stream`, `Quit`) with configurable minimize-to-tray.
+- **Hardware identity:** Dashboard, sidebar, and persisted layout use stable hardware keys (`luid`, physical disk key); GPU telemetry joins DXGI adapter LUIDs to PDH multi-engine counters and optional NVML/NVAPI enrichment.
