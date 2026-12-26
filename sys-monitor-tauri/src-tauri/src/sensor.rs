@@ -82,6 +82,8 @@ impl SensorProvider for GpuSensorProvider {
         let gpu_updates = gpu_updates.unwrap_or_default();
 
         let nvidia_telemetry = collector::poll_nvidia_telemetry(state, &gpu_updates, false);
+        let gpu_telemetry =
+            collector::poll_gpu_telemetry(state, &gpu_updates, nvidia_telemetry.as_ref(), false);
 
         RawPoll {
             gpu_updates,
@@ -91,6 +93,7 @@ impl SensorProvider for GpuSensorProvider {
                 .as_ref()
                 .is_some_and(crate::collector::GpuAdapterCatalog::is_confirmed),
             nvidia_telemetry,
+            gpu_telemetry,
             pdh_ok,
             ..Default::default()
         }

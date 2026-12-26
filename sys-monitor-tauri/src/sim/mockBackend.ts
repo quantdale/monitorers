@@ -34,6 +34,7 @@
 import type {
   CollectorLifecycleState,
   CollectorStatus,
+  GpuTelemetry,
   HistoryPayload,
   MetricValue,
   MetricsSnapshot,
@@ -58,6 +59,7 @@ export interface SimGpuSpec {
   util?: MetricValue;
   temp_c?: number | null;
   nvidia?: NvidiaTelemetry;
+  telemetry?: GpuTelemetry | null;
 }
 
 export type SimFault =
@@ -69,7 +71,7 @@ export type SimFault =
   | { kind: 'disk-remove'; key: string }
   | { kind: 'disk-add'; key: string }
   | { kind: 'gpu-remove'; name?: string; key?: string }
-  | { kind: 'gpu-add'; name: string; vendor?: GpuVendor; key?: string; nvidia?: NvidiaTelemetry }
+  | { kind: 'gpu-add'; name: string; vendor?: GpuVendor; key?: string; nvidia?: NvidiaTelemetry; telemetry?: GpuTelemetry | null }
   | { kind: 'schema-version'; version: number }
   /** Hold all live values for `ticks` further emissions. */
   | { kind: 'freeze'; ticks: number }
@@ -104,6 +106,8 @@ export interface SimScenario {
   degraded_sensors?: string[];
   /** Initial expected-unavailable sensor note tags. */
   unavailable_sensors?: string[];
+  /** Initial CPU model name override (e.g. 'AMD Ryzen 9 7950X'). */
+  cpu_name?: string;
   /** Initial CPU temperature override (or null). */
   cpu_temp_c?: number | null;
   /** Initial self CPU usage percentage override. */
@@ -246,6 +250,24 @@ function nvidiaStatsFor(gpu: SimGpuSpec, index: number): NvidiaTelemetry | null 
   };
 }
 
+function gpuTelemetryFor(gpu: SimGpuSpec, index: number): GpuTelemetry | null {
+  if (gpu.telemetry !== undefined) return gpu.telemetry;
+  const nv = nvidiaStatsFor(gpu, index);
+  if (nv) {
+    return {
+      temp_c: nv.temp_c ?? null,
+      power_w: nv.power_w ?? null,
+      mem_used_mb: nv.mem_used_mb ?? null,
+      mem_total_mb: nv.mem_total_mb ?? null,
+      fan_speed_pct: nv.fan_speed_pct ?? null,
+      fan_rpm: null,
+      clock_mhz: nv.clock_mhz ?? null,
+      mem_clock_mhz: null,
+    };
+  }
+  return null;
+}
+
 /**
  * The mock mirrors the production metrics schema. Kept as a local constant
  * rather than importing `EXPECTED_SCHEMA_VERSION` because this module MUST NOT
@@ -253,7 +275,7 @@ function nvidiaStatsFor(gpu: SimGpuSpec, index: number): NvidiaTelemetry | null 
  * production `SCHEMA_VERSION` in `collector/snapshot.rs` is the third value and
  * must always match; the equality is pinned by `src/sim/mockBackend.test.ts`.
  */
-const MOCK_SCHEMA_VERSION = 10;
+const MOCK_SCHEMA_VERSION = 11;
 
 /**
  * Production ring capacity. `MAX_HISTORY` lives in `useMetrics.ts`, which this
@@ -365,6 +387,7 @@ export class MockBackend {
   private emittedFullTicks = 0;
   private degradedSensors: string[];
   private unavailableSensors: string[];
+  private cpuName: string;
   private cpuTempC: number | null;
   private selfCpuPct: number | null;
   private selfRamMb: number | null;
@@ -432,6 +455,7 @@ export class MockBackend {
         shared_mem_total_mb: number | null;
         committed_mem_mb: number | null;
         nvidia: NvidiaTelemetry | null;
+        telemetry: GpuTelemetry | null;
       }
     >;
     degraded_sensors: string[];
@@ -487,6 +511,7 @@ export class MockBackend {
     this.corruptSettings = this.scenario.corrupt_settings ?? false;
     this.degradedSensors = [...new Set(this.scenario.degraded_sensors ?? [])].sort();
     this.unavailableSensors = [...new Set(this.scenario.unavailable_sensors ?? [])].sort();
+    this.cpuName = this.scenario.cpu_name ?? 'CPU';
     this.cpuTempC = this.scenario.cpu_temp_c === undefined ? 52 : this.scenario.cpu_temp_c;
     this.selfCpuPct = this.scenario.self_cpu_pct === undefined ? 0.4 : this.scenario.self_cpu_pct;
     this.selfRamMb = this.scenario.self_ram_mb === undefined ? 48 : this.scenario.self_ram_mb;
@@ -809,6 +834,7 @@ export class MockBackend {
             name: fault.name,
             vendor: fault.vendor ?? 'unknown',
             nvidia: fault.nvidia,
+            telemetry: fault.telemetry,
           });
         }
         break;
@@ -962,6 +988,7 @@ export class MockBackend {
         shared_mem_total_mb: g.shared_mem_total_mb ?? null,
         committed_mem_mb: g.committed_mem_mb ?? null,
         nvidia: g.nvidia ?? null,
+        telemetry: g.telemetry ?? null,
       })),
       cpu_freq_ghz: snap.cpu_freq_ghz ?? null,
       cpu_kernel_pct: snap.cpu_kernel_pct ?? null,
@@ -1030,12 +1057,13 @@ export class MockBackend {
       const util = g.util !== undefined ? g.util : clampUtilization(sinAt(wave, t));
       const utilNum = typeof util === 'number' ? util : 0;
       const isNvidia = g.vendor === 'nvidia';
+      const telemetry = gpuTelemetryFor(g, index);
       return {
         key: gpuKey(g, index),
         name: g.name,
         vendor: g.vendor ?? ('unknown' as GpuVendor),
         util,
-        temp_c: g.temp_c !== undefined ? g.temp_c : isNvidia ? (hashKey(g.name) % 25) + 40 : null,
+        temp_c: g.temp_c !== undefined ? g.temp_c : telemetry?.temp_c ?? (isNvidia ? (hashKey(g.name) % 25) + 40 : null),
         engine_3d_pct: utilNum,
         engine_video_pct: Math.round(utilNum * 0.25),
         engine_copy_pct: Math.round(utilNum * 0.08),
@@ -1045,6 +1073,7 @@ export class MockBackend {
         shared_mem_total_mb: 16216,
         committed_mem_mb: isNvidia ? 2300 : 4135,
         nvidia: nvidiaStatsFor(g, index),
+        telemetry,
       };
     });
 
@@ -1054,7 +1083,7 @@ export class MockBackend {
       on_tick: onTick,
       timestamp_ms: timestamp,
       cpu,
-      cpu_name: 'CPU',
+      cpu_name: this.cpuName,
       cpu_temp_c: this.cpuTempC,
       cpu_freq_ghz: 2.8 + 0.8 * Math.abs(Math.sin(t * 0.2)),
       cpu_kernel_pct: clampUtilization(cpu * 0.28),
@@ -1185,6 +1214,7 @@ export class MockBackend {
             shared_mem_total_mb: gpu.shared_mem_total_mb ?? null,
             committed_mem_mb: gpu.committed_mem_mb ?? null,
             nvidia: gpu.nvidia ?? null,
+            telemetry: gpu.telemetry ?? null,
           };
           h.gpus.set(gpu.key, entry);
         } else {
@@ -1200,6 +1230,7 @@ export class MockBackend {
           entry.shared_mem_total_mb = gpu.shared_mem_total_mb ?? null;
           entry.committed_mem_mb = gpu.committed_mem_mb ?? null;
           entry.nvidia = gpu.nvidia ?? null;
+          entry.telemetry = gpu.telemetry ?? null;
         }
         const v = gpu.values[i];
         entry.values.push(v === undefined ? null : v);
@@ -1315,6 +1346,7 @@ export class MockBackend {
           shared_mem_total_mb: entry ? entry.shared_mem_total_mb : null,
           committed_mem_mb: entry ? entry.committed_mem_mb : null,
           nvidia: entry ? entry.nvidia : nvidiaStatsFor(spec, index),
+          telemetry: entry ? entry.telemetry : gpuTelemetryFor(spec, index),
         };
       }),
       degraded_sensors: [...this.degradedSensors],
@@ -1355,7 +1387,7 @@ export class MockBackend {
       schema_version: this.schemaVersion,
       timestamps,
       cpu,
-      cpu_name: 'CPU',
+      cpu_name: this.cpuName,
       cpu_temp_c: this.cpuTempC,
       cpu_freq_ghz: 3.12,
       cpu_kernel_pct: 9.4,
@@ -1391,6 +1423,7 @@ export class MockBackend {
       gpus: this.gpus.map((g, index) => {
         const wave = gpuWave(g.name);
         const isNvidia = g.vendor === 'nvidia';
+        const telemetry = gpuTelemetryFor(g, index);
         return {
           key: gpuKey(g, index),
           name: g.name,
@@ -1398,7 +1431,7 @@ export class MockBackend {
           values: Array.from({ length: n }, (_, i) =>
             g.util !== undefined ? g.util : clampUtilization(sinAt(wave, i * dt)),
           ),
-          temp_c: g.temp_c !== undefined ? g.temp_c : isNvidia ? (hashKey(g.name) % 25) + 40 : null,
+          temp_c: g.temp_c !== undefined ? g.temp_c : telemetry?.temp_c ?? (isNvidia ? (hashKey(g.name) % 25) + 40 : null),
           engine_3d_pct: 32,
           engine_video_pct: 8,
           engine_copy_pct: 2,
@@ -1408,6 +1441,7 @@ export class MockBackend {
           shared_mem_total_mb: 16216,
           committed_mem_mb: isNvidia ? 2300 : 4135,
           nvidia: nvidiaStatsFor(g, index),
+          telemetry,
         };
       }),
       degraded_sensors: [...this.degradedSensors],

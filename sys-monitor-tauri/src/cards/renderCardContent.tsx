@@ -3,7 +3,7 @@ import type { ViewMode } from '../utils';
 import { historyMinMax } from '../utils';
 import type { SlicedHistory } from '../hooks/useMetrics';
 import { useLiveCpu, useLiveGpu, useLiveMemory } from '../hooks/liveScalarStore';
-import type { MetricValue, NvidiaTelemetry } from '../types/metrics';
+import type { GpuTelemetry, MetricValue, NvidiaTelemetry } from '../types/metrics';
 import { SortableCard } from '../components/SortableCard';
 import {
   badgeStyle,
@@ -14,6 +14,7 @@ import {
   formatGpuMemRatioGb,
   formatCompactTempC,
   formatFanPercent,
+  formatFanRpm,
   formatIops,
   formatMegabytes,
   formatMegabytesPerSecond,
@@ -378,6 +379,7 @@ interface GpuCardProps {
   sharedMemTotalMb: number | null;
   committedMemMb: number | null;
   nvidia: NvidiaTelemetry | null;
+  telemetry: GpuTelemetry | null;
   hasNvidiaData: boolean;
   color: string;
   timestamps: number[];
@@ -402,6 +404,7 @@ const GpuCard = memo(function GpuCard({
   sharedMemTotalMb,
   committedMemMb,
   nvidia,
+  telemetry,
   hasNvidiaData,
   color,
   timestamps,
@@ -436,6 +439,12 @@ const GpuCard = memo(function GpuCard({
       );
     }
 
+    const effectiveTempC = tempC ?? telemetry?.temp_c ?? null;
+    const hasPower = telemetry?.power_w != null && Number.isFinite(telemetry.power_w) && telemetry.power_w >= 0;
+    const hasClock = telemetry?.clock_mhz != null && Number.isFinite(telemetry.clock_mhz) && telemetry.clock_mhz > 0;
+    const hasFanPct =
+      telemetry?.fan_speed_pct != null && Number.isFinite(telemetry.fan_speed_pct) && telemetry.fan_speed_pct >= 0;
+    const fanRpmText = !hasFanPct ? formatFanRpm(telemetry?.fan_rpm) : null;
     const eng3d = formatWholePercent(engine3dPct);
     const engVid = formatWholePercent(engineVideoPct);
     const engCopy = formatWholePercent(engineCopyPct);
@@ -443,7 +452,9 @@ const GpuCard = memo(function GpuCard({
       dedicatedMemTotalMb != null && dedicatedMemTotalMb >= 512 && dedicatedMemUsedMb != null;
     const dedicatedText = showDedicated
       ? formatGpuMemRatioGb(dedicatedMemUsedMb, dedicatedMemTotalMb)
-      : null;
+      : telemetry?.mem_used_mb != null && telemetry.mem_total_mb != null && telemetry.mem_total_mb >= 512
+        ? formatGpuMemRatioGb(telemetry.mem_used_mb, telemetry.mem_total_mb)
+        : null;
     const sharedText = formatGpuMemRatioGb(sharedMemUsedMb, sharedMemTotalMb);
     const committedText = formatMemMbAsGb(committedMemMb);
 
@@ -452,9 +463,29 @@ const GpuCard = memo(function GpuCard({
         <span style={gpuVendorBadgeStyle(vendor)}>
           {gpuVendorLabel(vendor)}
         </span>
-        {tempC != null && Number.isFinite(tempC) && (
+        {effectiveTempC != null && Number.isFinite(effectiveTempC) && (
           <span title="GPU temperature" style={{ ...badgeStyle, minWidth: 'calc(7ch + 16px)', textAlign: 'center' }}>
-            {formatCompactTempC(tempC)}
+            {formatCompactTempC(effectiveTempC)}
+          </span>
+        )}
+        {hasPower && (
+          <span title="GPU power draw" style={{ ...badgeStyle, minWidth: 'calc(7ch + 16px)', textAlign: 'center' }}>
+            {formatWatts(telemetry?.power_w)}
+          </span>
+        )}
+        {hasClock && (
+          <span title="GPU core clock" style={{ ...badgeStyle, minWidth: 'calc(8ch + 16px)', textAlign: 'center' }}>
+            {formatMegahertz(telemetry?.clock_mhz)}
+          </span>
+        )}
+        {hasFanPct && (
+          <span title="GPU fan speed" style={{ ...badgeStyle, minWidth: 'calc(4ch + 16px)', textAlign: 'center' }}>
+            {formatFanPercent(telemetry?.fan_speed_pct)}
+          </span>
+        )}
+        {fanRpmText !== null && (
+          <span title="GPU fan speed (RPM)" style={badgeStyle}>
+            {fanRpmText}
           </span>
         )}
         {eng3d !== null && (
@@ -494,6 +525,7 @@ const GpuCard = memo(function GpuCard({
     tempC,
     hasNvidiaData,
     nvidia,
+    telemetry,
     engine3dPct,
     engineVideoPct,
     engineCopyPct,
@@ -641,6 +673,7 @@ export function renderCardContent({ id, metrics, viewMode, hasNvidiaData, diskNa
         sharedMemTotalMb={gpu.shared_mem_total_mb ?? null}
         committedMemMb={gpu.committed_mem_mb ?? null}
         nvidia={gpu.nvidia ?? null}
+        telemetry={gpu.telemetry ?? null}
         hasNvidiaData={hasNvidiaData}
         color={gpuSeries[gpuIdx % gpuSeries.length]}
         timestamps={metrics.timestamps}

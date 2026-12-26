@@ -10,7 +10,7 @@ use crate::state::HistoryStore;
 
 /// Bump in lockstep with `EXPECTED_SCHEMA_VERSION` in the frontend
 /// (`src/hooks/useMetrics.ts`) when `MetricsSnapshot`'s shape changes.
-pub const SCHEMA_VERSION: u32 = 10;
+pub const SCHEMA_VERSION: u32 = 11;
 
 /// Every 4th tick is a full poll (fresh CPU/mem/net/disk/GPU I/O, history committed).
 /// The other 3 ticks are registry-only (CPU + GPU scalar refresh, no history write).
@@ -84,6 +84,20 @@ pub struct NvidiaTelemetrySnapshot {
     pub clock_mhz: Option<u32>,
 }
 
+/// Vendor-agnostic GPU telemetry snapshot carried for NVIDIA, AMD, Intel, and
+/// generic WDDM adapters whenever extended sensors are available.
+#[derive(serde::Serialize, Clone)]
+pub struct GpuTelemetrySnapshot {
+    pub temp_c: Option<f64>,
+    pub power_w: Option<f64>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_total_mb: Option<u64>,
+    pub fan_speed_pct: Option<u32>,
+    pub fan_rpm: Option<u32>,
+    pub clock_mhz: Option<u32>,
+    pub mem_clock_mhz: Option<u32>,
+}
+
 #[derive(serde::Serialize, Clone)]
 pub struct GpuSnapshot {
     pub key: String,
@@ -100,6 +114,7 @@ pub struct GpuSnapshot {
     pub shared_mem_total_mb: Option<u64>,
     pub committed_mem_mb: Option<u64>,
     pub nvidia: Option<NvidiaTelemetrySnapshot>,
+    pub telemetry: Option<GpuTelemetrySnapshot>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -164,6 +179,7 @@ pub struct GpuHistory {
     pub shared_mem_total_mb: Option<u64>,
     pub committed_mem_mb: Option<u64>,
     pub nvidia: Option<NvidiaTelemetrySnapshot>,
+    pub telemetry: Option<GpuTelemetrySnapshot>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -357,6 +373,19 @@ fn telemetry_snapshot(telemetry: &crate::state::NvidiaTelemetry) -> NvidiaTeleme
     }
 }
 
+fn gpu_telemetry_snapshot(telemetry: &crate::state::GpuTelemetry) -> GpuTelemetrySnapshot {
+    GpuTelemetrySnapshot {
+        temp_c: telemetry.temp_c,
+        power_w: telemetry.power_w,
+        mem_used_mb: telemetry.mem_used_mb,
+        mem_total_mb: telemetry.mem_total_mb,
+        fan_speed_pct: telemetry.fan_speed_pct,
+        fan_rpm: telemetry.fan_rpm,
+        clock_mhz: telemetry.clock_mhz,
+        mem_clock_mhz: telemetry.mem_clock_mhz,
+    }
+}
+
 // ── SNAPSHOT BUILDER ─────────────────────────────────────────────────────────
 
 pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> MetricsSnapshot {
@@ -390,7 +419,19 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
         .map(|(key, name, hist)| {
             let vendor = gpu_vendor_tag(s, key, name).to_string();
             let nvidia = s.nvidia_telemetry.get(key).map(telemetry_snapshot);
-            let temp_c = nvidia.as_ref().and_then(|telemetry| telemetry.temp_c);
+            let telemetry = s
+                .gpu_telemetry
+                .get(key)
+                .map(gpu_telemetry_snapshot)
+                .or_else(|| {
+                    s.nvidia_telemetry
+                        .get(key)
+                        .map(|nv| gpu_telemetry_snapshot(&crate::state::GpuTelemetry::from(nv)))
+                });
+            let temp_c = telemetry
+                .as_ref()
+                .and_then(|t| t.temp_c)
+                .or_else(|| nvidia.as_ref().and_then(|t| t.temp_c));
             let mem = s.gpu_memory.get(key).copied().unwrap_or_default();
             GpuSnapshot {
                 key: key.clone(),
@@ -413,6 +454,7 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
                 shared_mem_total_mb: mem.shared_total_mb,
                 committed_mem_mb: mem.committed_mb,
                 nvidia,
+                telemetry,
                 temp_c,
             }
         })
@@ -502,13 +544,26 @@ pub fn build_history_payload(s: &HistoryStore, window_secs: u64) -> HistoryPaylo
             .iter()
             .map(|(key, name, hist)| {
                 let nvidia = s.nvidia_telemetry.get(key).map(telemetry_snapshot);
+                let telemetry = s
+                    .gpu_telemetry
+                    .get(key)
+                    .map(gpu_telemetry_snapshot)
+                    .or_else(|| {
+                        s.nvidia_telemetry
+                            .get(key)
+                            .map(|nv| gpu_telemetry_snapshot(&crate::state::GpuTelemetry::from(nv)))
+                    });
+                let temp_c = telemetry
+                    .as_ref()
+                    .and_then(|t| t.temp_c)
+                    .or_else(|| nvidia.as_ref().and_then(|t| t.temp_c));
                 let mem = s.gpu_memory.get(key).copied().unwrap_or_default();
                 GpuHistory {
                     key: key.clone(),
                     name: name.clone(),
                     vendor: gpu_vendor_tag(s, key, name).to_string(),
                     values: slice_aligned_history(hist, &s.timestamps, window_secs),
-                    temp_c: nvidia.as_ref().and_then(|telemetry| telemetry.temp_c),
+                    temp_c,
                     engine_3d_pct: s.gpu_engine_3d_pct.get(key).copied(),
                     engine_video_pct: s.gpu_engine_video_pct.get(key).copied(),
                     engine_copy_pct: s.gpu_engine_copy_pct.get(key).copied(),
@@ -518,6 +573,7 @@ pub fn build_history_payload(s: &HistoryStore, window_secs: u64) -> HistoryPaylo
                     shared_mem_total_mb: mem.shared_total_mb,
                     committed_mem_mb: mem.committed_mb,
                     nvidia,
+                    telemetry,
                 }
             })
             .collect(),
@@ -958,8 +1014,8 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_v10_fields_projected_in_snapshot_and_history() {
-        assert_eq!(SCHEMA_VERSION, 10);
+    fn test_schema_v11_fields_projected_in_snapshot_and_history() {
+        assert_eq!(SCHEMA_VERSION, 11);
         let mut s = HistoryStore::new("test");
         s.cpu_freq_ghz = Some(3.45);
         s.cpu_kernel_pct = Some(12.5);
@@ -1006,7 +1062,7 @@ mod tests {
         ));
 
         let snap = build_snapshot(&s, true, 1_700_000_000_000);
-        assert_eq!(snap.schema_version, 10);
+        assert_eq!(snap.schema_version, SCHEMA_VERSION);
         assert_eq!(snap.cpu_freq_ghz, Some(3.45));
         assert_eq!(snap.cpu_kernel_pct, Some(12.5));
         assert_eq!(snap.cpu_processes, Some(420));
@@ -1031,7 +1087,7 @@ mod tests {
         assert_eq!(snap.gpus[0].committed_mem_mb, Some(3072));
 
         let history = build_history_payload(&s, 10);
-        assert_eq!(history.schema_version, 10);
+        assert_eq!(history.schema_version, SCHEMA_VERSION);
         assert_eq!(history.cpu_freq_ghz, Some(3.45));
         assert_eq!(history.mem_cached_gb, Some(3.2));
         assert_eq!(history.disks[0].temp_c, Some(49.0));
@@ -1127,6 +1183,78 @@ mod tests {
         let payload = build_history_payload(&s, 10);
         assert_eq!(snap.gpus[0].vendor, "nvidia");
         assert_eq!(payload.gpus[0].vendor, snap.gpus[0].vendor);
+    }
+
+    #[test]
+    fn test_snapshot_and_history_carry_amd_and_intel_unified_telemetry() {
+        let mut s = HistoryStore::new("AMD Ryzen 9 7950X");
+        s.gpu_entries.push((
+            "0x0001AAA1".to_string(),
+            "Radeon RX 7900 XTX".to_string(),
+            VecDeque::from([Some(62.0)]),
+        ));
+        s.gpu_vendors
+            .insert("0x0001AAA1".to_string(), GpuVendor::Amd);
+        s.gpu_telemetry.insert(
+            "0x0001AAA1".to_string(),
+            crate::state::GpuTelemetry {
+                temp_c: Some(68.5),
+                power_w: Some(245.0),
+                mem_used_mb: None,
+                mem_total_mb: None,
+                fan_speed_pct: Some(44),
+                fan_rpm: Some(1420),
+                clock_mhz: Some(2490),
+                mem_clock_mhz: Some(2500),
+            },
+        );
+        s.gpu_entries.push((
+            "0x0001BBB2".to_string(),
+            "Arc B580".to_string(),
+            VecDeque::from([Some(31.0)]),
+        ));
+        s.gpu_vendors
+            .insert("0x0001BBB2".to_string(), GpuVendor::Intel);
+        s.gpu_telemetry.insert(
+            "0x0001BBB2".to_string(),
+            crate::state::GpuTelemetry {
+                temp_c: Some(54.0),
+                power_w: Some(82.5),
+                mem_used_mb: None,
+                mem_total_mb: None,
+                fan_speed_pct: None,
+                fan_rpm: Some(1100),
+                clock_mhz: Some(2670),
+                mem_clock_mhz: None,
+            },
+        );
+        s.push_timestamp(1_700_000_000_000);
+
+        let snap = build_snapshot(&s, true, 1_700_000_000_000);
+        let hist = build_history_payload(&s, 10);
+
+        assert_eq!(snap.cpu_name, "AMD Ryzen 9 7950X");
+        assert_eq!(snap.gpus[0].vendor, "amd");
+        assert_eq!(snap.gpus[0].temp_c, Some(68.5));
+        assert!(snap.gpus[0].nvidia.is_none());
+        let amd_t = snap.gpus[0].telemetry.as_ref().unwrap();
+        assert_eq!(amd_t.power_w, Some(245.0));
+        assert_eq!(amd_t.clock_mhz, Some(2490));
+        assert_eq!(amd_t.fan_speed_pct, Some(44));
+        assert_eq!(hist.gpus[0].temp_c, Some(68.5));
+        assert_eq!(
+            hist.gpus[0].telemetry.as_ref().unwrap().power_w,
+            Some(245.0)
+        );
+
+        assert_eq!(snap.gpus[1].vendor, "intel");
+        assert_eq!(snap.gpus[1].temp_c, Some(54.0));
+        assert!(snap.gpus[1].nvidia.is_none());
+        let intel_t = snap.gpus[1].telemetry.as_ref().unwrap();
+        assert_eq!(intel_t.power_w, Some(82.5));
+        assert_eq!(intel_t.fan_rpm, Some(1100));
+        assert_eq!(intel_t.clock_mhz, Some(2670));
+        assert_eq!(hist.gpus[1].temp_c, Some(54.0));
     }
 
     // --- build_history_payload: disk without history (padding path) ---

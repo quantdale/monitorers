@@ -1,6 +1,9 @@
+pub mod amd_gpu;
 mod cpu;
+pub mod d3dkmt;
 mod disk;
-mod gpu;
+pub(crate) mod gpu;
+pub mod intel_gpu;
 pub mod nvidia;
 pub mod run_loop;
 pub mod snapshot;
@@ -149,12 +152,26 @@ pub fn new_pdh_gpu_query() -> Option<crate::state::PdhHandles> {
             query,
             windows::core::w!(r"\Processor Information(_Total)\% Processor Performance"),
         );
+        let cpu_pct_max_freq_counter = add_opt(
+            query,
+            windows::core::w!(r"\Processor Information(_Total)\% of Maximum Frequency"),
+        );
         let cpu_kernel_pct_counter = add_opt(
             query,
             windows::core::w!(r"\Processor Information(_Total)\% Privileged Time"),
         );
         let cpu_ctx_switches_counter =
             add_opt(query, windows::core::w!(r"\System\Context Switches/sec"));
+
+        // ACPI Thermal Zone PDH fallback (works even when WMI is unavailable).
+        let thermal_zone_high_prec_counter = add_opt(
+            query,
+            windows::core::w!(r"\Thermal Zone Information(*)\High Precision Temperature"),
+        );
+        let thermal_zone_temp_counter = add_opt(
+            query,
+            windows::core::w!(r"\Thermal Zone Information(*)\Temperature"),
+        );
 
         // Memory cache counters (Standby + Modified page lists).
         let mem_standby_core_counter = add_opt(
@@ -201,8 +218,11 @@ pub fn new_pdh_gpu_query() -> Option<crate::state::PdhHandles> {
             disk_iops_counter,
             cpu_freq_counter,
             cpu_perf_pct_counter,
+            cpu_pct_max_freq_counter,
             cpu_kernel_pct_counter,
             cpu_ctx_switches_counter,
+            thermal_zone_high_prec_counter,
+            thermal_zone_temp_counter,
             mem_standby_core_counter,
             mem_standby_normal_counter,
             mem_standby_reserve_counter,
@@ -344,9 +364,18 @@ pub fn poll(
             .then(|| counter.and_then(crate::pdh::read_pdh_counter_value))
             .flatten()
     };
-    let cpu_freq_ghz = cpu::compute_cpu_freq_ghz(
+    let cpu_temp_c = cpu_temp_c.or_else(|| {
+        pdh_collected_ok
+            .then(|| cpu::query_cpu_temp_pdh(&collector.pdh))
+            .flatten()
+    });
+    let cpu_power_freqs = cpu::query_cpu_power_freqs(collector.system.cpus().len());
+    let cpu_freq_ghz = cpu::compute_cpu_freq_ghz_extended(
         pdh_scalar(collector.pdh.cpu_freq_counter),
         pdh_scalar(collector.pdh.cpu_perf_pct_counter),
+        pdh_scalar(collector.pdh.cpu_pct_max_freq_counter),
+        cpu_power_freqs.max_mhz,
+        cpu_power_freqs.current_mhz,
         sysinfo_avg_mhz,
     );
     let cpu_kernel_pct =
@@ -400,6 +429,8 @@ pub fn poll(
     }
 
     let nvidia_telemetry = poll_nvidia_telemetry(collector, &gpu_updates, true);
+    let gpu_telemetry =
+        poll_gpu_telemetry(collector, &gpu_updates, nvidia_telemetry.as_ref(), true);
 
     crate::state::RawPoll {
         cpu_usage,
@@ -426,6 +457,7 @@ pub fn poll(
             .as_ref()
             .is_some_and(GpuAdapterCatalog::is_confirmed),
         nvidia_telemetry,
+        gpu_telemetry,
         disk_active: disk.active,
         disk_read_mb_s: disk.read_mb_s,
         disk_write_mb_s: disk.write_mb_s,
@@ -559,6 +591,167 @@ pub(crate) fn poll_nvidia_telemetry(
     }
 }
 
+/// Per-adapter RTD3 standby state machine for discrete non-NVIDIA GPUs (AMD/Intel).
+/// Integrated GPUs are always considered awake; discrete GPUs start parked and
+/// wake only when PDH reports active engine load (`> 0.05%`), re-entering
+/// standby after `NVIDIA_IDLE_STANDBY_TICKS` consecutive idle full ticks.
+fn advance_adapter_standby(
+    standby_map: &mut HashMap<String, bool>,
+    idle_streaks: &mut HashMap<String, u32>,
+    entry: &GpuPollEntry,
+    is_full_tick: bool,
+) -> (bool, bool) {
+    // Returns (is_awake, just_woke)
+    if entry.kind == crate::hardware::GpuKind::Integrated {
+        return (true, false);
+    }
+    let active_load = entry.util.is_some_and(|u| u > 0.05);
+    let standby = standby_map.entry(entry.key.clone()).or_insert(true);
+    let streak = idle_streaks.entry(entry.key.clone()).or_insert(0);
+    if active_load {
+        let just_woke = *standby;
+        *standby = false;
+        *streak = 0;
+        return (true, just_woke);
+    }
+    if *standby {
+        return (false, false);
+    }
+    if is_full_tick {
+        *streak = streak.saturating_add(1);
+        if *streak >= crate::state::NVIDIA_IDLE_STANDBY_TICKS {
+            *standby = true;
+            return (false, false);
+        }
+    }
+    (true, false)
+}
+
+/// Poll unified multi-vendor GPU telemetry (NVIDIA NVML/NVAPI, AMD ADL2,
+/// Intel IGCL, and universal Windows WDDM D3DKMT fallback).
+///
+/// Rate-limited to 1 Hz (or immediately on wake / full tick) so 250 ms live
+/// scalar ticks stay lightweight and never wake RTD3-parked discrete GPUs.
+pub(crate) fn poll_gpu_telemetry(
+    collector: &mut crate::state::CollectorState,
+    gpu_updates: &[GpuPollEntry],
+    nvidia_telemetry: Option<&HashMap<String, crate::state::NvidiaTelemetry>>,
+    is_full_tick: bool,
+) -> Option<HashMap<String, crate::state::GpuTelemetry>> {
+    use crate::hardware::GpuVendor;
+
+    if gpu_updates.is_empty() {
+        return None;
+    }
+
+    let mut awake_non_nvidia: Vec<&GpuPollEntry> = Vec::new();
+    let mut any_just_woke = false;
+    for entry in gpu_updates {
+        if entry.vendor == GpuVendor::Nvidia {
+            continue;
+        }
+        let (awake, just_woke) = advance_adapter_standby(
+            &mut collector.discrete_gpu_standby,
+            &mut collector.discrete_gpu_idle_streaks,
+            entry,
+            is_full_tick,
+        );
+        if just_woke {
+            any_just_woke = true;
+        }
+        if awake {
+            awake_non_nvidia.push(entry);
+        }
+    }
+
+    let due = is_full_tick
+        || any_just_woke
+        || nvidia_telemetry.is_some()
+        || collector.gpu_telemetry_enrichment_due();
+    if !due {
+        return None;
+    }
+    collector.mark_gpu_telemetry_enrichment();
+
+    let mut unified: HashMap<String, crate::state::GpuTelemetry> = HashMap::new();
+
+    // 1. Seed NVIDIA GPUs from NVML/NVAPI results when available.
+    if let Some(nv_map) = nvidia_telemetry {
+        for (key, nv) in nv_map {
+            let t = crate::state::GpuTelemetry::from(nv);
+            if t.is_any_present() {
+                unified.insert(key.clone(), t);
+            }
+        }
+    }
+
+    // 2. AMD ADL2 (`atiadlxx.dll`) for awake AMD GPUs.
+    let awake_amd: Vec<GpuPollEntry> = awake_non_nvidia
+        .iter()
+        .filter(|e| e.vendor == GpuVendor::Amd)
+        .map(|e| (*e).clone())
+        .collect();
+    if !awake_amd.is_empty() {
+        collector.retry_amd_adl_if_due();
+        if let Some(ref adl) = collector.amd_adl {
+            let readings = adl.query();
+            for (key, t) in amd_gpu::reconcile_amd_readings(&awake_amd, &readings) {
+                if t.is_any_present() {
+                    unified.insert(key, t);
+                }
+            }
+        }
+    }
+
+    // 3. Intel IGCL (`ControlLib.dll`) for awake Intel GPUs.
+    let awake_intel_keys: HashSet<&str> = awake_non_nvidia
+        .iter()
+        .filter(|e| e.vendor == GpuVendor::Intel)
+        .map(|e| e.key.as_str())
+        .collect();
+    if !awake_intel_keys.is_empty() {
+        collector.retry_intel_igcl_if_due();
+        if let Some(ref mut igcl) = collector.intel_igcl {
+            for (key, t) in igcl.query(&awake_intel_keys) {
+                if t.is_any_present() {
+                    unified.insert(key, t);
+                }
+            }
+        }
+    }
+
+    // 4. Universal Windows WDDM D3DKMT (`gdi32.dll`) fallback for every awake
+    // adapter (AMD, Intel, Unknown, and awake NVIDIA cards missing NVML fields).
+    if let (Some(ref d3dkmt), Some(ref catalog)) = (&collector.d3dkmt, &collector.gpu_adapters) {
+        for entry in gpu_updates {
+            let is_awake = if entry.vendor == GpuVendor::Nvidia {
+                !collector.nvidia_standby
+            } else {
+                awake_non_nvidia.iter().any(|e| e.key == entry.key)
+            };
+            if !is_awake {
+                continue;
+            }
+            // Skip D3DKMT when vendor SDK already provided both temp and core clock.
+            if let Some(existing) = unified.get(&entry.key) {
+                if existing.temp_c.is_some() && existing.clock_mhz.is_some() {
+                    continue;
+                }
+            }
+            let Some(&(high, low)) = catalog.luids.get(&entry.key) else {
+                continue;
+            };
+            if let Some(wddm) = d3dkmt.query_luid(high, low) {
+                let slot = unified.entry(entry.key.clone()).or_default();
+                slot.merge_fallback(&wddm);
+            }
+        }
+    }
+
+    unified.retain(|_, t| t.is_any_present());
+    Some(unified)
+}
+
 /// Commit only CPU-related fields from a RawPoll into HistoryStore (full tick).
 /// Also refreshes `cpu_latest` so it's never stale relative to the value just
 /// pushed into `cpu_history` in the same tick (ARC-007).
@@ -592,6 +785,23 @@ pub fn commit_gpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
 
     if let Some(telemetry) = &poll.nvidia_telemetry {
         store.nvidia_telemetry = telemetry.clone();
+    }
+    if let Some(telemetry) = &poll.gpu_telemetry {
+        store.gpu_telemetry = telemetry.clone();
+        if poll.nvidia_telemetry.is_none() {
+            for (k, nv) in &store.nvidia_telemetry {
+                store
+                    .gpu_telemetry
+                    .entry(k.clone())
+                    .or_insert_with(|| crate::state::GpuTelemetry::from(nv));
+            }
+        }
+    } else if let Some(nv_map) = &poll.nvidia_telemetry {
+        for (k, nv) in nv_map {
+            store
+                .gpu_telemetry
+                .insert(k.clone(), crate::state::GpuTelemetry::from(nv));
+        }
     }
 
     // Remember the previous entry order so grace-window ghosts below keep a
@@ -663,6 +873,7 @@ pub fn commit_gpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
                 store.gpu_engine_video_pct.remove(&key);
                 store.gpu_engine_copy_pct.remove(&key);
                 store.gpu_memory.remove(&key);
+                store.gpu_telemetry.remove(&key);
             } else {
                 push_history(&mut hist, None, MAX_HISTORY);
                 if let Some(v) = store.gpu_latest.get(&key) {
@@ -718,6 +929,17 @@ pub fn commit_gpu_scalar(store: &mut crate::state::HistoryStore, poll: &crate::s
     store.gpu_latest = next;
     if let Some(telemetry) = &poll.nvidia_telemetry {
         store.nvidia_telemetry = telemetry.clone();
+    }
+    if let Some(telemetry) = &poll.gpu_telemetry {
+        store.gpu_telemetry = telemetry.clone();
+        if poll.nvidia_telemetry.is_none() {
+            for (k, nv) in &store.nvidia_telemetry {
+                store
+                    .gpu_telemetry
+                    .entry(k.clone())
+                    .or_insert_with(|| crate::state::GpuTelemetry::from(nv));
+            }
+        }
     }
 }
 
@@ -1488,8 +1710,11 @@ mod tests {
         assert!((0.0..=100.0).contains(&raw.cpu_usage));
         assert!(raw.mem_total_gb >= 0.0);
         assert!(raw.mem_pct >= 0.0);
-        // No WMI connection => no thermal-zone query possible.
-        assert_eq!(raw.cpu_temp_c, None);
+        // Without WMI, PDH Thermal Zone Information fallback may still provide
+        // a valid Celsius reading on supported hosts, or degrade cleanly to None.
+        if let Some(temp) = raw.cpu_temp_c {
+            assert!(temp.is_finite() && (0.5..=125.0).contains(&temp));
+        }
     }
 
     #[test]

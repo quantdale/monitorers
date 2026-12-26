@@ -246,6 +246,77 @@ describe('renderCardContent', () => {
     expect(c.textContent).not.toContain('MB');
   });
 
+  it('amd gpu card with extended telemetry — renders AMD badge, temp, power, clock, fan %, VRAM, and engines', async () => {
+    const m = sliced({
+      cpu_name: 'AMD Ryzen 9 7950X 16-Core Processor',
+      gpus: [{
+        key: 'gpu-amd',
+        name: 'Radeon RX 7900 XTX',
+        vendor: 'amd',
+        values: [60, 72],
+        temp_c: 68.5,
+        engine_3d_pct: 72,
+        engine_video_pct: 6,
+        engine_copy_pct: 2,
+        dedicated_mem_used_mb: 8192,
+        dedicated_mem_total_mb: 24576,
+        nvidia: null,
+        telemetry: {
+          temp_c: 68.5,
+          power_w: 245.5,
+          clock_mhz: 2490,
+          fan_speed_pct: 44,
+          fan_rpm: 1420,
+        },
+        latest: 72,
+      }],
+    });
+    const c = await mount(
+      renderCardContent({ id: 'gpu_gpu-amd', metrics: m, viewMode: 'default', hasNvidiaData: false })
+    );
+    expect(c.textContent).toContain('Radeon RX 7900 XTX');
+    expect(c.textContent).toContain('AMD');
+    expect(c.textContent).toContain('68.5°C');
+    expect(c.textContent).toContain('245.5 W');
+    expect(c.textContent).toContain('2490 MHz');
+    expect(c.textContent).toContain('44%');
+    expect(c.textContent).toContain('3D 72%');
+    expect(c.textContent).toContain('VRAM 8.0/24.0 GB');
+  });
+
+  it('intel arc gpu card with IGCL/WDDM telemetry — renders Intel badge, temp, power, clock, and RPM fan fallback', async () => {
+    const m = sliced({
+      gpus: [{
+        key: 'gpu-arc',
+        name: 'Arc B580',
+        vendor: 'intel',
+        values: [41],
+        temp_c: 54,
+        dedicated_mem_used_mb: 4096,
+        dedicated_mem_total_mb: 12288,
+        nvidia: null,
+        telemetry: {
+          temp_c: 54,
+          power_w: 82.5,
+          clock_mhz: 2670,
+          fan_speed_pct: null,
+          fan_rpm: 1100,
+        },
+        latest: 41,
+      }],
+    });
+    const c = await mount(
+      renderCardContent({ id: 'gpu_gpu-arc', metrics: m, viewMode: 'default', hasNvidiaData: false })
+    );
+    expect(c.textContent).toContain('Arc B580');
+    expect(c.textContent).toContain('Intel');
+    expect(c.textContent).toContain('54.0°C');
+    expect(c.textContent).toContain('82.5 W');
+    expect(c.textContent).toContain('2670 MHz');
+    expect(c.textContent).toContain('1100 RPM');
+    expect(c.textContent).toContain('VRAM 4.0/12.0 GB');
+  });
+
   it('list view — min/max line from history', async () => {
     const c = await mount(
       renderCardContent({ id: 'cpu', metrics: sliced(), viewMode: 'list', hasNvidiaData: false })

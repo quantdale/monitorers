@@ -24,7 +24,7 @@ export const MAX_HISTORY = 3600;
 const PRUNE_GRACE_MS = 5000;
 const EMPTY_STRING_ARRAY: string[] = [];
 
-export const EXPECTED_SCHEMA_VERSION = 10;
+export const EXPECTED_SCHEMA_VERSION = 11;
 
 export const SCHEMA_MISMATCH_MESSAGE =
   'Frontend/backend metrics schema mismatch. Rebuild the application so both sides use the same version.';
@@ -224,6 +224,7 @@ export function mergeGpuHistory(
         shared_mem_total_mb: update.shared_mem_total_mb === undefined ? gpu.shared_mem_total_mb ?? null : update.shared_mem_total_mb,
         committed_mem_mb: update.committed_mem_mb === undefined ? gpu.committed_mem_mb ?? null : update.committed_mem_mb,
         nvidia: update.nvidia ?? null,
+        telemetry: update.telemetry === undefined ? gpu.telemetry ?? null : update.telemetry,
         last_seen_ts: now,
       });
     } else if (now - (gpu.last_seen_ts ?? now) <= pruneGraceMs) {
@@ -255,6 +256,7 @@ export function mergeGpuHistory(
       shared_mem_total_mb: snapshot.shared_mem_total_mb ?? null,
       committed_mem_mb: snapshot.committed_mem_mb ?? null,
       nvidia: snapshot.nvidia ?? null,
+      telemetry: snapshot.telemetry ?? null,
       last_seen_ts: now,
     });
   }
@@ -521,6 +523,7 @@ function normalizeHistoryPayload(payload: HistoryPayload): HistoryPayload {
       values: (gpu.values ?? []).map(normalizeMetricValue),
       temp_c: gpu.temp_c ?? null,
       nvidia: gpu.nvidia ?? null,
+      telemetry: gpu.telemetry ?? null,
       last_seen_ts: now,
     })),
   };

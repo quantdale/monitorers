@@ -557,6 +557,38 @@ describe('mock schema parity with production', () => {
     expect(payload.schema_version).toBe(EXPECTED_SCHEMA_VERSION);
     expect(defaultScenario().schema_version).toBe(EXPECTED_SCHEMA_VERSION);
   });
+
+  it('supports AMD CPU + AMD GPU + Intel Arc GPU scenarios with unified telemetry', async () => {
+    const backend = makeBackend({
+      version: 1,
+      cpu_name: 'AMD Ryzen 9 7950X',
+      cpu_temp_c: 63,
+      gpus: [
+        {
+          key: 'amd-0',
+          name: 'Radeon RX 7900 XTX',
+          vendor: 'amd',
+          telemetry: { temp_c: 67, power_w: 220, clock_mhz: 2450, fan_speed_pct: 40 },
+        },
+        {
+          key: 'intel-0',
+          name: 'Arc B580',
+          vendor: 'intel',
+          telemetry: { temp_c: 55, power_w: 95, clock_mhz: 2650, fan_rpm: 1200 },
+        },
+      ],
+    });
+    const history = await backend.getHistory();
+    expect(history.cpu_name).toBe('AMD Ryzen 9 7950X');
+    expect(history.gpus).toHaveLength(2);
+    expect(history.gpus[0].vendor).toBe('amd');
+    expect(history.gpus[0].temp_c).toBe(67);
+    expect(history.gpus[0].nvidia).toBeNull();
+    expect(history.gpus[0].telemetry?.power_w).toBe(220);
+    expect(history.gpus[1].vendor).toBe('intel');
+    expect(history.gpus[1].temp_c).toBe(55);
+    expect(history.gpus[1].telemetry?.fan_rpm).toBe(1200);
+  });
 });
 
 describe('MockBackend single-clock timestamp channel', () => {

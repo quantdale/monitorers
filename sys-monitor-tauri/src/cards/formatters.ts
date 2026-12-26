@@ -71,6 +71,11 @@ export function formatFanPercent(value: number | null | undefined): string {
   return `${Math.min(100, value).toFixed(0)}%`;
 }
 
+export function formatFanRpm(value: number | null | undefined): string | null {
+  if (value == null || !Number.isFinite(value) || value <= 0) return null;
+  return `${Math.round(value)} RPM`;
+}
+
 export function formatMegahertz(value: number | null | undefined): string {
   if (value == null || !Number.isFinite(value) || value < 0) return '—';
   return `${value.toFixed(0)} MHz`;

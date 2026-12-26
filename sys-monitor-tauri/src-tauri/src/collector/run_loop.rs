@@ -165,7 +165,7 @@ struct WmiThermalPoller {
 impl WmiThermalPoller {
     const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-    fn spawn() -> Self {
+    fn spawn(cpu_vendor: crate::hardware::CpuVendor) -> Self {
         let latest = Arc::new(StdMutex::new((false, None)));
         let worker_stop = Arc::new(AtomicBool::new(false));
         let worker_paused = Arc::new(AtomicBool::new(false));
@@ -179,7 +179,7 @@ impl WmiThermalPoller {
         let handle = match std::thread::Builder::new()
             .name("wmi-thermal".to_string())
             .spawn(move || {
-                let connection = wmi::WMIConnection::new().ok();
+                let mut prober = crate::collector::cpu::CpuTempProber::new(cpu_vendor);
                 while !stop_bg.load(Ordering::Acquire) {
                     if paused_bg.load(Ordering::Acquire) {
                         let (lock, cvar) = &*wake_bg;
@@ -190,7 +190,7 @@ impl WmiThermalPoller {
                         }
                         continue;
                     }
-                    let temp = crate::collector::query_cpu_temp_c(connection.as_ref());
+                    let temp = prober.poll();
                     {
                         let mut guard = latest_bg.lock().unwrap_or_else(|e| e.into_inner());
                         *guard = (true, temp);
@@ -674,7 +674,7 @@ pub fn run_collector_loop_with_options(
                             return LoopOutcome::Panicked(message);
                         }
                         if wmi_ready && thermal_poller.is_none() {
-                            let poller = WmiThermalPoller::spawn();
+                            let poller = WmiThermalPoller::spawn(state.cpu_identity.vendor.clone());
                             poller.set_paused(!window_visible);
                             thermal_poller = Some(poller);
                         }
@@ -1148,7 +1148,7 @@ mod tests {
         assert_eq!(unavailable_settled, vec!["cpu_temp".to_string()]);
 
         // Exercise real WmiThermalPoller spawn, pause/read, and bounded Drop.
-        let poller = WmiThermalPoller::spawn();
+        let poller = WmiThermalPoller::spawn(crate::hardware::CpuVendor::Unknown);
         poller.set_paused(true);
         let _ = poller.read();
         drop(poller);

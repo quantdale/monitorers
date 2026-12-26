@@ -330,6 +330,77 @@ pub struct NvidiaTelemetry {
     pub clock_mhz: Option<u32>,
 }
 
+/// Vendor-agnostic per-GPU extended telemetry populated from NVML/NVAPI
+/// (NVIDIA), ADL2 (AMD), IGCL (Intel), and/or Windows WDDM D3DKMT (all vendors).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuTelemetry {
+    pub temp_c: Option<f64>,
+    pub power_w: Option<f64>,
+    pub mem_used_mb: Option<u64>,
+    pub mem_total_mb: Option<u64>,
+    pub fan_speed_pct: Option<u32>,
+    pub fan_rpm: Option<u32>,
+    pub clock_mhz: Option<u32>,
+    pub mem_clock_mhz: Option<u32>,
+}
+
+impl GpuTelemetry {
+    pub fn is_any_present(&self) -> bool {
+        self.temp_c.is_some()
+            || self.power_w.is_some()
+            || self.mem_used_mb.is_some()
+            || self.mem_total_mb.is_some()
+            || self.fan_speed_pct.is_some()
+            || self.fan_rpm.is_some()
+            || self.clock_mhz.is_some()
+            || self.mem_clock_mhz.is_some()
+    }
+
+    /// Fill any missing (`None`) fields from a lower-priority provider (e.g.
+    /// WDDM D3DKMT complementing a vendor SDK).
+    pub fn merge_fallback(&mut self, fallback: &Self) {
+        if self.temp_c.is_none() {
+            self.temp_c = fallback.temp_c;
+        }
+        if self.power_w.is_none() {
+            self.power_w = fallback.power_w;
+        }
+        if self.mem_used_mb.is_none() {
+            self.mem_used_mb = fallback.mem_used_mb;
+        }
+        if self.mem_total_mb.is_none() {
+            self.mem_total_mb = fallback.mem_total_mb;
+        }
+        if self.fan_speed_pct.is_none() {
+            self.fan_speed_pct = fallback.fan_speed_pct;
+        }
+        if self.fan_rpm.is_none() {
+            self.fan_rpm = fallback.fan_rpm;
+        }
+        if self.clock_mhz.is_none() {
+            self.clock_mhz = fallback.clock_mhz;
+        }
+        if self.mem_clock_mhz.is_none() {
+            self.mem_clock_mhz = fallback.mem_clock_mhz;
+        }
+    }
+}
+
+impl From<&NvidiaTelemetry> for GpuTelemetry {
+    fn from(nv: &NvidiaTelemetry) -> Self {
+        Self {
+            temp_c: nv.temp_c,
+            power_w: nv.power_w,
+            mem_used_mb: nv.mem_used_mb,
+            mem_total_mb: nv.mem_total_mb,
+            fan_speed_pct: nv.fan_speed_pct,
+            fan_rpm: None,
+            clock_mhz: nv.clock_mhz,
+            mem_clock_mhz: None,
+        }
+    }
+}
+
 // ── RawPoll ──────────────────────────────────────────────────────────────────
 // Intermediate result produced by the collector after all I/O completes.
 // Passed to the history commit function without holding any lock.
@@ -360,6 +431,7 @@ pub struct RawPoll {
     /// missing metadata. PDH failure still prevents all GPU pruning.
     pub gpu_inventory_confirmed: bool,
     pub nvidia_telemetry: Option<HashMap<String, NvidiaTelemetry>>,
+    pub gpu_telemetry: Option<HashMap<String, GpuTelemetry>>,
     pub disk_active: HashMap<String, Option<f64>>,
     pub disk_read_mb_s: HashMap<String, f64>,
     pub disk_write_mb_s: HashMap<String, f64>,
@@ -450,6 +522,21 @@ pub struct CollectorState {
     /// Retry a failed NVML initialization at a bounded cadence so a driver or
     /// hot-plug recovery can become visible without reinitializing per tick.
     pub nvml_last_attempt: Option<Instant>,
+    /// Universal Windows WDDM D3DKMT provider (`gdi32.dll`), works across AMD,
+    /// Intel, NVIDIA, and generic WDDM adapters.
+    pub d3dkmt: Option<crate::collector::d3dkmt::D3dkmtApi>,
+    /// Lazy AMD ADL2 provider (`atiadlxx.dll`), initialized only when an AMD GPU is present.
+    pub amd_adl: Option<crate::collector::amd_gpu::AmdAdlContext>,
+    pub amd_adl_last_attempt: Option<Instant>,
+    /// Lazy Intel IGCL provider (`ControlLib.dll`), initialized only when an Intel GPU is present.
+    pub intel_igcl: Option<crate::collector::intel_gpu::IntelIgclContext>,
+    pub intel_igcl_last_attempt: Option<Instant>,
+    /// Per-adapter RTD3 standby tracking for non-NVIDIA discrete GPUs (AMD/Intel).
+    /// Keyed by stable LUID key so an idle discrete GPU is never woken from D3cold.
+    pub discrete_gpu_standby: HashMap<String, bool>,
+    pub discrete_gpu_idle_streaks: HashMap<String, u32>,
+    /// 1 Hz cadence gate for multi-vendor GPU telemetry enrichment.
+    pub gpu_telemetry_last_enrichment: Instant,
 }
 
 impl CollectorState {
@@ -530,6 +617,60 @@ impl CollectorState {
             nvml_init_rx: None,
             #[cfg(feature = "nvml")]
             nvml_last_attempt: None,
+            d3dkmt: crate::collector::d3dkmt::D3dkmtApi::load(),
+            amd_adl: None,
+            amd_adl_last_attempt: None,
+            intel_igcl: None,
+            intel_igcl_last_attempt: None,
+            discrete_gpu_standby: HashMap::new(),
+            discrete_gpu_idle_streaks: HashMap::new(),
+            gpu_telemetry_last_enrichment: Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        }
+    }
+
+    pub fn gpu_telemetry_enrichment_due(&self) -> bool {
+        self.gpu_telemetry_last_enrichment.elapsed() >= std::time::Duration::from_secs(1)
+    }
+
+    pub fn mark_gpu_telemetry_enrichment(&mut self) {
+        self.gpu_telemetry_last_enrichment = Instant::now();
+    }
+
+    pub fn retry_amd_adl_if_due(&mut self) {
+        const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+        if self.amd_adl.is_some() {
+            return;
+        }
+        let due = self
+            .amd_adl_last_attempt
+            .is_none_or(|last| last.elapsed() >= RETRY_INTERVAL);
+        if !due {
+            return;
+        }
+        self.amd_adl_last_attempt = Some(Instant::now());
+        if let Some(ctx) = crate::collector::amd_gpu::AmdAdlContext::init() {
+            eprintln!("[AMD ADL] Initialized successfully");
+            self.amd_adl = Some(ctx);
+        }
+    }
+
+    pub fn retry_intel_igcl_if_due(&mut self) {
+        const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+        if self.intel_igcl.is_some() {
+            return;
+        }
+        let due = self
+            .intel_igcl_last_attempt
+            .is_none_or(|last| last.elapsed() >= RETRY_INTERVAL);
+        if !due {
+            return;
+        }
+        self.intel_igcl_last_attempt = Some(Instant::now());
+        if let Some(ctx) = crate::collector::intel_gpu::IntelIgclContext::init() {
+            eprintln!("[Intel IGCL] Initialized successfully");
+            self.intel_igcl = Some(ctx);
         }
     }
 
@@ -647,6 +788,7 @@ pub struct HistoryStore {
     pub gpu_engine_copy_pct: HashMap<String, f64>,
     pub gpu_memory: HashMap<String, crate::collector::GpuMemoryTelemetry>,
     pub nvidia_telemetry: HashMap<String, NvidiaTelemetry>,
+    pub gpu_telemetry: HashMap<String, GpuTelemetry>,
     pub disk_active_histories: HashMap<String, VecDeque<Option<f64>>>,
     pub disk_display_order: Vec<String>,
     pub disk_read_mb_s: HashMap<String, f64>,
@@ -713,6 +855,7 @@ impl HistoryStore {
             gpu_engine_copy_pct: HashMap::new(),
             gpu_memory: HashMap::new(),
             nvidia_telemetry: HashMap::new(),
+            gpu_telemetry: HashMap::new(),
             disk_active_histories: HashMap::new(),
             disk_display_order: Vec::new(),
             disk_read_mb_s: HashMap::new(),

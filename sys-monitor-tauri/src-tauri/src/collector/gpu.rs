@@ -34,7 +34,7 @@ pub fn extract_luid_from_name(name: &str) -> Option<String> {
     Some(gpu_luid_key(high, low))
 }
 
-fn gpu_luid_key(high: u32, low: u32) -> String {
+pub(crate) fn gpu_luid_key(high: u32, low: u32) -> String {
     if high == 0 {
         format!("0x{low:08X}")
     } else {
@@ -238,6 +238,7 @@ fn gpu_class_from_kind(kind: &crate::hardware::GpuKind) -> GpuClass {
     }
 }
 
+#[cfg(test)]
 /// Classify a LUID as iGPU or dGPU from its unstripped DXGI adapter caption.
 fn classify_luid(luid: &str, vendor_map: &HashMap<String, String>) -> GpuClass {
     match vendor_map
@@ -256,9 +257,28 @@ fn is_software_adapter(flags: u32, vendor_id: u32) -> bool {
 fn vendor_from_dxgi_id(vendor_id: u32, unstripped_caption: &str) -> crate::hardware::GpuVendor {
     match vendor_id {
         0x10DE => crate::hardware::GpuVendor::Nvidia,
-        0x1002 => crate::hardware::GpuVendor::Amd,
+        0x1002 | 0x1022 => crate::hardware::GpuVendor::Amd,
         0x8086 => crate::hardware::GpuVendor::Intel,
         _ => crate::hardware::classify_gpu(unstripped_caption).0,
+    }
+}
+
+/// Refine an `Unknown` GPU form factor using DXGI hardware memory budgets:
+/// discrete cards expose >= 1 GiB of dedicated VRAM, while integrated GPUs
+/// expose a small carveout (< 1 GiB) paired with shared system memory.
+pub(crate) fn refine_gpu_kind_with_dxgi_budget(
+    name_kind: crate::hardware::GpuKind,
+    budget: Option<(u64, u64)>,
+) -> crate::hardware::GpuKind {
+    if name_kind != crate::hardware::GpuKind::Unknown {
+        return name_kind;
+    }
+    match budget {
+        Some((dedicated_mb, _)) if dedicated_mb >= 1024 => crate::hardware::GpuKind::Discrete,
+        Some((dedicated_mb, shared_mb)) if dedicated_mb < 1024 && shared_mb > 0 => {
+            crate::hardware::GpuKind::Integrated
+        }
+        _ => crate::hardware::GpuKind::Unknown,
     }
 }
 
@@ -269,6 +289,8 @@ fn vendor_from_dxgi_id(vendor_id: u32, unstripped_caption: &str) -> crate::hardw
 pub struct GpuAdapterCatalog {
     pub captions: HashMap<String, String>,
     pub vendors: HashMap<String, crate::hardware::GpuVendor>,
+    /// Raw DXGI `(high, low)` adapter LUID per key for D3DKMT queries.
+    pub luids: HashMap<String, (u32, u32)>,
     /// DXGI `(dedicated_video_mb, shared_system_mb)` memory budgets per LUID.
     pub mem_budgets_mb: HashMap<String, (u64, u64)>,
     pub software_keys: HashSet<String>,
@@ -278,6 +300,17 @@ pub struct GpuAdapterCatalog {
 impl GpuAdapterCatalog {
     pub fn is_confirmed(&self) -> bool {
         self.confirmed
+    }
+}
+
+fn parse_luid_key(key: &str) -> Option<(u32, u32)> {
+    if let Some((high_s, low_s)) = key.split_once('_') {
+        let high = u32::from_str_radix(high_s.strip_prefix("0x")?, 16).ok()?;
+        let low = u32::from_str_radix(low_s.strip_prefix("0x")?, 16).ok()?;
+        Some((high, low))
+    } else {
+        let low = u32::from_str_radix(key.strip_prefix("0x")?, 16).ok()?;
+        Some((0, low))
     }
 }
 
@@ -292,6 +325,9 @@ fn catalog_from_adapters_with_budgets(
         if software {
             catalog.software_keys.insert(key);
         } else {
+            if let Some(raw_luid) = parse_luid_key(&key) {
+                catalog.luids.insert(key.clone(), raw_luid);
+            }
             catalog.vendors.insert(key.clone(), vendor);
             catalog
                 .mem_budgets_mb
@@ -413,6 +449,7 @@ struct MergedGpuEntry {
 fn merge_gpu_utilization_by_caption(
     captions: Option<&HashMap<String, String>>,
     vendors: Option<&HashMap<String, crate::hardware::GpuVendor>>,
+    mem_budgets_mb: Option<&HashMap<String, (u64, u64)>>,
     luid_totals: &HashMap<String, Option<f64>>,
     gpu_unknown_vendor_lock: &OnceLock<()>,
 ) -> Vec<MergedGpuEntry> {
@@ -422,12 +459,14 @@ fn merge_gpu_utilization_by_caption(
     };
     let mut entries: Vec<MergedGpuEntry> = Vec::new();
     for (luid, caption) in captions {
-        let (fallback_vendor, kind) = crate::hardware::classify_gpu(caption);
+        let (fallback_vendor, name_kind) = crate::hardware::classify_gpu(caption);
         let vendor = vendors
             .and_then(|map| map.get(luid))
             .cloned()
             .unwrap_or(fallback_vendor);
-        let class = classify_luid(luid, captions);
+        let budget = mem_budgets_mb.and_then(|map| map.get(luid).copied());
+        let kind = refine_gpu_kind_with_dxgi_budget(name_kind, budget);
+        let class = gpu_class_from_kind(&kind);
         if matches!(class, GpuClass::Unknown) {
             gpu_unknown_vendor_lock.get_or_init(|| {
                 eprintln!(
@@ -506,6 +545,7 @@ fn merge_gpu_utilization(
     let mut entries = merge_gpu_utilization_by_caption(
         Some(&catalog.captions),
         Some(&catalog.vendors),
+        Some(&catalog.mem_budgets_mb),
         totals,
         error_log,
     );
@@ -643,6 +683,22 @@ mod tests {
         assert_eq!(classify_luid("intel-discrete", &map), GpuClass::DGpu);
         assert_eq!(classify_luid("amd-integrated", &map), GpuClass::IGpu);
         assert_eq!(classify_luid("unknown", &map), GpuClass::Unknown);
+    }
+
+    #[test]
+    fn dxgi_memory_budget_refines_ambiguous_amd_and_intel_gpu_form_factors() {
+        use crate::hardware::{GpuKind, GpuVendor};
+        assert_eq!(vendor_from_dxgi_id(0x1002, "Generic"), GpuVendor::Amd);
+        assert_eq!(vendor_from_dxgi_id(0x1022, "Generic"), GpuVendor::Amd);
+        assert_eq!(vendor_from_dxgi_id(0x8086, "Generic"), GpuVendor::Intel);
+        assert_eq!(
+            refine_gpu_kind_with_dxgi_budget(GpuKind::Unknown, Some((12288, 16384))),
+            GpuKind::Discrete
+        );
+        assert_eq!(
+            refine_gpu_kind_with_dxgi_budget(GpuKind::Unknown, Some((128, 16384))),
+            GpuKind::Integrated
+        );
     }
 
     // --- extract_luid_from_name ---
@@ -876,6 +932,7 @@ mod tests {
         let entries = merge_gpu_utilization_by_caption(
             Some(&vendor_map),
             None,
+            None,
             &luid_totals,
             &gpu_error_lock,
         );
@@ -922,6 +979,7 @@ mod tests {
         let entries = merge_gpu_utilization_by_caption(
             Some(&vendor_map),
             None,
+            None,
             &luid_totals,
             &gpu_error_lock,
         );
@@ -950,6 +1008,7 @@ mod tests {
 
         let entries = merge_gpu_utilization_by_caption(
             Some(&vendor_map),
+            None,
             None,
             &luid_totals,
             &gpu_error_lock,

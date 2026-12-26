@@ -80,24 +80,33 @@ pub struct CpuIdentity {
 
 impl CpuIdentity {
     /// Read the CPU identity from an ALREADY-REFRESHED sysinfo System.
+    /// Uses CPUID `vendor_id()` first (`GenuineIntel` / `AuthenticAMD`),
+    /// falling back to brand-string matching when `vendor_id` is absent or
+    /// generic.
     pub fn from_sysinfo(system: &sysinfo::System) -> Self {
-        let brand = system
-            .cpus()
-            .first()
-            .map(|cpu| cpu.brand())
-            .unwrap_or_default();
-        Self::from_brand(brand)
+        let first = system.cpus().first();
+        let brand = first.map(|cpu| cpu.brand()).unwrap_or_default();
+        let vendor_id = first.map(|cpu| cpu.vendor_id()).unwrap_or_default();
+        Self::from_vendor_and_brand(vendor_id, brand)
+    }
+
+    pub fn from_vendor_and_brand(vendor_id: &str, brand: &str) -> Self {
+        let vendor = match cpu_vendor_from_id(vendor_id) {
+            CpuVendor::Unknown => cpu_vendor_from_brand(brand),
+            detected => detected,
+        };
+        Self {
+            vendor,
+            name: if brand.trim().is_empty() {
+                "Unknown CPU".to_string()
+            } else {
+                brand.trim().to_string()
+            },
+        }
     }
 
     pub fn from_brand(brand: &str) -> Self {
-        Self {
-            vendor: cpu_vendor_from_brand(brand),
-            name: if brand.is_empty() {
-                "Unknown CPU".to_string()
-            } else {
-                brand.to_string()
-            },
-        }
+        Self::from_vendor_and_brand("", brand)
     }
 }
 
@@ -113,11 +122,33 @@ impl HardwareProfile {
     }
 }
 
+fn cpu_vendor_from_id(vendor_id: &str) -> CpuVendor {
+    let lower = vendor_id.trim().to_ascii_lowercase();
+    if lower == "genuineintel" || lower.contains("intel") {
+        CpuVendor::Intel
+    } else if lower == "authenticamd" || lower == "amdisbetter!" || lower.contains("amd") {
+        CpuVendor::Amd
+    } else {
+        CpuVendor::Unknown
+    }
+}
+
 fn cpu_vendor_from_brand(brand: &str) -> CpuVendor {
     let brand = brand.to_lowercase();
-    if brand.contains("intel") {
+    if brand.contains("intel")
+        || brand.contains("core(tm)")
+        || brand.contains("xeon")
+        || brand.contains("pentium")
+        || brand.contains("celeron")
+    {
         CpuVendor::Intel
-    } else if brand.contains("amd") {
+    } else if brand.contains("amd")
+        || brand.contains("ryzen")
+        || brand.contains("epyc")
+        || brand.contains("threadripper")
+        || brand.contains("athlon")
+        || brand.contains("fx-")
+    {
         CpuVendor::Amd
     } else {
         CpuVendor::Unknown
@@ -169,6 +200,7 @@ pub fn classify_gpu(name: &str) -> (GpuVendor, GpuKind) {
         GpuVendor::Intel
             if lower.contains("discrete")
                 || lower.contains("dedicated")
+                || lower.contains("arc pro")
                 || lower.split_whitespace().any(|part| {
                     let model = part.trim_matches(|c: char| !c.is_ascii_alphanumeric());
                     model.strip_prefix('a').is_some_and(|digits| {
@@ -183,13 +215,28 @@ pub fn classify_gpu(name: &str) -> (GpuVendor, GpuKind) {
             GpuKind::Discrete
         }
         GpuVendor::Intel
-            if lower.contains("uhd") || lower.contains("iris") || lower.contains("integrated") =>
+            if lower.contains("uhd")
+                || lower.contains("iris")
+                || lower.contains("hd graphics")
+                || lower.contains("integrated")
+                || (lower.contains("arc")
+                    && lower.split_whitespace().any(|part| {
+                        let model = part.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                        model.len() == 4
+                            && model.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+                            && matches!(model.as_bytes()[3], b'v' | b't')
+                    })) =>
         {
             GpuKind::Integrated
         }
         GpuVendor::Amd
             if lower.contains("rx ")
                 || lower.contains("radeon pro")
+                || lower.contains("radeon vii")
+                || lower.contains("instinct")
+                || lower.contains("firepro")
+                || lower.contains("discrete")
+                || lower.contains("dedicated")
                 || (lower.contains("vega")
                     && (lower.contains("vega 56")
                         || lower.contains("vega 64")
@@ -200,7 +247,16 @@ pub fn classify_gpu(name: &str) -> (GpuVendor, GpuKind) {
         GpuVendor::Amd
             if lower.contains("apu")
                 || lower.contains("radeon graphics")
-                || lower.contains("integrated") =>
+                || lower.contains("radeon(tm) graphics")
+                || lower.contains("integrated")
+                || (lower.contains("radeon")
+                    && lower.split_whitespace().any(|part| {
+                        let model = part.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+                        model.len() == 4
+                            && matches!(model.as_bytes()[0], b'6' | b'7' | b'8')
+                            && model.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+                            && model.as_bytes()[3] == b'm'
+                    })) =>
         {
             GpuKind::Integrated
         }
@@ -515,6 +571,54 @@ mod tests {
         assert_eq!(
             classify_gpu("NVIDIA Adapter"),
             (GpuVendor::Nvidia, GpuKind::Unknown)
+        );
+    }
+
+    #[test]
+    fn test_cpu_identity_uses_cpuid_vendor_and_amd_brand_families() {
+        let amd_cpuid = CpuIdentity::from_vendor_and_brand("AuthenticAMD", "Ryzen 9 9950X 16-Core");
+        assert_eq!(amd_cpuid.vendor, CpuVendor::Amd);
+        assert_eq!(amd_cpuid.name, "Ryzen 9 9950X 16-Core");
+
+        let epyc = CpuIdentity::from_brand("EPYC 9654 96-Core Processor");
+        assert_eq!(epyc.vendor, CpuVendor::Amd);
+
+        let tr = CpuIdentity::from_brand("Threadripper PRO 7995WX");
+        assert_eq!(tr.vendor, CpuVendor::Amd);
+
+        let intel_cpuid = CpuIdentity::from_vendor_and_brand("GenuineIntel", "Core Ultra 9 285K");
+        assert_eq!(intel_cpuid.vendor, CpuVendor::Intel);
+    }
+
+    #[test]
+    fn test_classify_gpu_modern_amd_and_intel_lineups() {
+        assert_eq!(
+            classify_gpu("AMD Radeon(TM) 780M Graphics"),
+            (GpuVendor::Amd, GpuKind::Integrated)
+        );
+        assert_eq!(
+            classify_gpu("AMD Radeon 890M"),
+            (GpuVendor::Amd, GpuKind::Integrated)
+        );
+        assert_eq!(
+            classify_gpu("AMD Radeon RX 9070 XT"),
+            (GpuVendor::Amd, GpuKind::Discrete)
+        );
+        assert_eq!(
+            classify_gpu("AMD Radeon VII"),
+            (GpuVendor::Amd, GpuKind::Discrete)
+        );
+        assert_eq!(
+            classify_gpu("Intel(R) Arc(TM) B580 Graphics"),
+            (GpuVendor::Intel, GpuKind::Discrete)
+        );
+        assert_eq!(
+            classify_gpu("Intel(R) Arc(TM) 140V GPU"),
+            (GpuVendor::Intel, GpuKind::Integrated)
+        );
+        assert_eq!(
+            classify_gpu("Intel(R) HD Graphics 630"),
+            (GpuVendor::Intel, GpuKind::Integrated)
         );
     }
 }

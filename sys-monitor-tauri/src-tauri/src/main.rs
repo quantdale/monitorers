@@ -1182,6 +1182,7 @@ mod tests {
                 shared_mem_total_mb: None,
                 committed_mem_mb: None,
                 nvidia: None,
+                telemetry: None,
             }],
             degraded_sensors: vec![],
             unavailable_sensors: vec![],

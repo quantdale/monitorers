@@ -38,6 +38,17 @@ export interface NvidiaTelemetry {
   clock_mhz?: number | null;
 }
 
+export interface GpuTelemetry {
+  temp_c?: number | null;
+  power_w?: number | null;
+  mem_used_mb?: number | null;
+  mem_total_mb?: number | null;
+  fan_speed_pct?: number | null;
+  fan_rpm?: number | null;
+  clock_mhz?: number | null;
+  mem_clock_mhz?: number | null;
+}
+
 export interface DiskSnapshot {
   key: string;
   active: MetricValue;
@@ -66,6 +77,7 @@ export interface GpuSnapshot {
   shared_mem_total_mb?: number | null;
   committed_mem_mb?: number | null;
   nvidia?: NvidiaTelemetry | null;
+  telemetry?: GpuTelemetry | null;
 }
 
 export interface MetricsSnapshot {
@@ -146,6 +158,7 @@ export interface GpuHistory {
   shared_mem_total_mb?: number | null;
   committed_mem_mb?: number | null;
   nvidia?: NvidiaTelemetry | null;
+  telemetry?: GpuTelemetry | null;
   /**
    * Frontend-only ghost-pruning bookkeeping: monotonic timestamp (ms) when
    * this GPU was last seen in a live snapshot. Not part of the Rust IPC
