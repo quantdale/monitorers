@@ -4,14 +4,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut software: Vec<_> = catalog.software_keys.into_iter().collect();
     software.sort();
     let disks = sysinfo::Disks::new_with_refreshed_list();
-    let empty_pdh = sys_monitor_tauri::state::PdhHandles {
-        query: None,
-        gpu_3d_counter: None,
-        disk_active_counter: None,
-        disk_read_counter: None,
-        disk_write_counter: None,
-        disk_response_counter: None,
-    };
+    let empty_pdh = sys_monitor_tauri::state::PdhHandles::default();
     let ioctl_disks = sys_monitor_tauri::collector::query_disk_info_ioctl(&disks, &empty_pdh);
     let mut disk_summary: Vec<_> = ioctl_disks
         .into_iter()

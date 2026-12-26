@@ -73,10 +73,7 @@ interface Props {
   /** Second series for dual-line charts (e.g. network upload/download). No fill, line only. */
   secondaryHistory?: MetricValue[];
   secondaryColor?: string;
-  /** Custom list view value and min/max when default formatting doesn't apply (e.g. network KB/s). */
-  listViewValue?: string | React.ReactNode;
-  listViewMinMax?: string | React.ReactNode;
-  /** Default/tile scale line. Percent cards derive one from the window; network passes a throughput peak. */
+  /** Default/tile/list scale line. Percent cards derive one from the window; network passes a throughput peak. */
   rangeCaption?: string;
 }
 
@@ -108,8 +105,6 @@ export const MetricCard = memo(function MetricCard({
   dragHandleProps,
   secondaryHistory,
   secondaryColor,
-  listViewValue,
-  listViewMinMax,
   rangeCaption,
 }: Props) {
   const hasChart = history != null && history.length > 0;
@@ -199,110 +194,388 @@ export const MetricCard = memo(function MetricCard({
     </button>
   );
 
-  if (viewMode === 'list') {
-    const { min, max } = listMinMax;
-    const displayValue = listViewValue ?? value;
-    const displayMinMax = listViewMinMax ?? formatPercentRange(min, max);
+  const scaleCaption = rangeCaption ?? formatPercentRange(listMinMax.min, listMinMax.max);
+  const ChannelIcon = id === 'cpu' ? Cpu : id === 'memory' ? MemoryStick : id === 'network' ? Network : id.startsWith('disk_') ? HardDrive : Monitor;
 
+  if (viewMode === 'list') {
     return (
       <div
-        className="metric-card"
+        className="metric-card metric-list-card"
         data-testid={`metric-card-${id}`}
         style={{
           ...cardShell,
-          // Series-hue spine: the row announces which channel it is before you
-          // read the title (the same per-card accent the chart uses).
-          borderWidth: '1px 1px 1px 3px',
-          borderColor: tint(color, 0.4),
-          // Grows instead of clipping: a fixed 50px height with overflow:hidden
-          // cut the network card's wrapped range pills off entirely (measured
-          // scrollHeight 72 > clientHeight 50 at a 390px viewport).
-          minHeight: 50,
-          display: 'flex',
-          flexDirection: 'row',
-          alignItems: 'stretch',
+          borderRadius: 12,
+          borderColor: 'rgba(255, 255, 255, 0.08)',
+          boxShadow: `inset 3px 0 0 ${color}, ${cardShell.boxShadow}`,
+          backgroundImage: `linear-gradient(90deg, ${tint(color, 0.075)}, transparent 24%)`,
           opacity: isDragging ? 0.5 : 1,
           overflow: 'hidden',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', alignSelf: 'center' }}>
-          {dragHandle}
-        </div>
-
-        {/* Left panel — title + value on line 1, min/max on line 2. A flexible
-            basis with a minimum keeps long hardware names and value pills from
-            squeezing the title into an ellipsis. */}
-        <div
-          style={{
-            flex: '1 1 55%',
-            maxWidth: '65%',
-            display: 'flex',
-            flexDirection: 'column',
-            justifyContent: 'center',
-            padding: '8px 12px',
-            gap: 3,
-            minWidth: 0,
-            // Nothing may paint outside the panel: a value group wider than the
-            // panel (disk cards carry "Active Time n%" + "Avg: n ms") used to
-            // overflow onto the chart column instead of wrapping.
-            overflowWrap: 'anywhere',
-          }}
-        >
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', fontSize: type.body, color: textPrimary, gap: 3, minWidth: 0 }}>
-            <span
-              data-testid={`metric-title-${id}`}
-              title={subtitle ? `${title} — ${subtitle}` : title}
-              style={{ color: textSecondary, fontWeight: 600, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere' }}
-            >{title}</span>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', fontFamily: fontMono, fontVariantNumeric: 'tabular-nums', fontWeight: 650 }}>{displayValue}</div>
+        <div className="metric-list-grid">
+          <div className="metric-list-drag" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            {dragHandle}
           </div>
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
-            {typeof displayMinMax === 'string' ? (
-              <span style={{ fontSize: type.micro, color: textMuted, fontFamily: fontMono, fontVariantNumeric: 'tabular-nums' }}>{displayMinMax}</span>
-            ) : (
-              displayMinMax
+
+          {/* Zone 1: Hardware identity (channel icon + title + optional model subtitle) */}
+          <div
+            className="metric-list-identity"
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              minWidth: 0,
+              overflowWrap: 'anywhere',
+            }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 30,
+                height: 30,
+                flexShrink: 0,
+                borderRadius: radius.control,
+                color,
+                background: tint(color, 0.13),
+              }}
+            >
+              <ChannelIcon size={15} />
+            </span>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div
+                data-testid={`metric-title-${id}`}
+                title={subtitle ? `${title} — ${subtitle}` : title}
+                style={{
+                  color: textPrimary,
+                  fontSize: type.body,
+                  fontWeight: 650,
+                  lineHeight: 1.3,
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {title}
+              </div>
+              {subtitle && (
+                <div
+                  title={subtitle}
+                  style={{
+                    color: textMuted,
+                    fontSize: type.micro,
+                    lineHeight: 1.35,
+                    overflowWrap: 'anywhere',
+                  }}
+                >
+                  {subtitle}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Zone 2: Aligned primary numeral + window range */}
+          <div
+            className="metric-list-metric"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'center',
+              gap: 2,
+              minWidth: 0,
+              overflowWrap: 'anywhere',
+            }}
+          >
+            {value !== '' && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  minWidth: 0,
+                }}
+              >
+                <span
+                  data-testid={`metric-primary-${id}`}
+                  style={{
+                    color: textPrimary,
+                    fontSize: 21,
+                    fontWeight: 680,
+                    fontFamily: fontMono,
+                    fontVariantNumeric: 'tabular-nums',
+                    letterSpacing: '-0.03em',
+                    lineHeight: 1.15,
+                  }}
+                >
+                  {value}
+                </span>
+                {valueLabel !== undefined && (
+                  <span style={{ color: textMuted, fontSize: type.micro, fontWeight: 500 }}>
+                    {valueLabel}
+                  </span>
+                )}
+              </div>
+            )}
+            {scaleCaption !== '' && (
+              <span
+                data-testid={`metric-range-${id}`}
+                style={{
+                  fontSize: type.micro,
+                  color: textMuted,
+                  fontFamily: fontMono,
+                  fontVariantNumeric: 'tabular-nums',
+                  lineHeight: 1.35,
+                  overflowWrap: 'anywhere',
+                }}
+              >
+                {scaleCaption}
+              </span>
+            )}
+          </div>
+
+          {/* Zone 3: Rich hardware telemetry pills (temp, RAM, R/W, ↓/↑, NVML) */}
+          <div
+            className="metric-list-badges"
+            data-testid={`metric-badges-${id}`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              alignContent: 'center',
+              gap: '5px 5px',
+              flexWrap: 'wrap',
+              minWidth: 0,
+            }}
+          >
+            {badge}
+          </div>
+
+          {/* Zone 4: Inset sparkline well */}
+          <div
+            className="metric-list-chart"
+            style={{
+              borderRadius: radius.control,
+              border: '1px solid rgba(255, 255, 255, 0.06)',
+              background: `linear-gradient(180deg, ${tint(color, 0.09)}, rgba(0,0,0,0) 72%), ${surfaceSunken}`,
+              padding: '4px 4px',
+              overflow: 'hidden',
+              minWidth: 0,
+            }}
+          >
+            {hasChart && (
+              <div data-testid={`metric-chart-${id}`} {...chartMetadata} style={{ width: '100%', height: '100%' }}>
+                <Suspense fallback={<ChartLoading height="100%" />}>
+                  <MetricChart
+                    data={data}
+                    yDomain={yDomain}
+                    color={color}
+                    secondaryColor={secondaryColor}
+                    hasSecondary={hasSecondary}
+                    showTimeAxis={false}
+                    label={resolvedChartLabel}
+                  />
+                </Suspense>
+              </div>
             )}
           </div>
         </div>
+      </div>
+    );
+  }
 
-        {/* Right panel — chart inset on a sunken well tinted with the series
-            hue, separated by a hairline. The tint is what makes seven identical
-            shapes instantly distinguishable at a glance. */}
-        <div
-          style={{
-            flex: '1 1 45%',
-            minWidth: 120,
-            borderLeft: '1px solid rgba(255, 255, 255, 0.07)',
-            background: `linear-gradient(180deg, ${tint(color, 0.09)}, rgba(0,0,0,0) 70%), ${surfaceSunken}`,
-            borderRadius: `0 ${radius.card}px ${radius.card}px 0`,
-            padding: '4px 0',
-          }}
-        >
-          {hasChart && (
-            <div data-testid={`metric-chart-${id}`} {...chartMetadata} style={{ width: '100%', height: '100%' }}>
-            <Suspense fallback={<ChartLoading height="100%" />}>
+  // Default view: compact full-width detail cards (~200px tall on desktop)
+  // placing identity, aligned primary readout + range, and telemetry badges in
+  // one responsive header bar above a full-width time-axis chart.
+  if (viewMode === 'default') {
+    return (
+      <div
+        className="metric-card metric-default-card"
+        data-testid={`metric-card-${id}`}
+        style={{
+          ...cardShell,
+          borderRadius: 14,
+          padding: '12px 16px 12px',
+          borderColor: tint(color, 0.28),
+          backgroundImage: `radial-gradient(ellipse at top right, ${tint(color, 0.065)}, transparent 60%)`,
+          opacity: isDragging ? 0.5 : 1,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+      >
+        <div className="metric-default-header" data-testid={`metric-header-${id}`}>
+          <div
+            className="metric-default-identity"
+            style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}
+          >
+            <span
+              aria-hidden="true"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 30,
+                height: 30,
+                flexShrink: 0,
+                borderRadius: radius.control,
+                color,
+                background: tint(color, 0.12),
+              }}
+            >
+              <ChannelIcon size={16} />
+            </span>
+            <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+              <div
+                data-testid={`metric-title-${id}`}
+                title={title}
+                style={{
+                  color: textPrimary,
+                  fontSize: type.body,
+                  fontWeight: 650,
+                  lineHeight: '18px',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {title}
+              </div>
+              {subtitle && (
+                <div
+                  title={subtitle}
+                  style={{
+                    color: textMuted,
+                    fontSize: type.micro,
+                    lineHeight: '15px',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  }}
+                >
+                  {subtitle}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div
+            className="metric-default-metric"
+            data-testid={`metric-value-${id}`}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'center',
+              gap: 2,
+              minWidth: 0,
+            }}
+          >
+            {value !== '' && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: 6,
+                  minWidth: 0,
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {valueLabel !== undefined && (
+                  <span style={{ color: textMuted, fontSize: type.micro, fontWeight: 500, flexShrink: 0 }}>
+                    {valueLabel}{' '}
+                  </span>
+                )}
+                <span
+                  data-testid={`metric-primary-${id}`}
+                  style={{
+                    color: textPrimary,
+                    fontSize: 22,
+                    fontWeight: 680,
+                    fontFamily: fontMono,
+                    fontVariantNumeric: 'tabular-nums',
+                    letterSpacing: '-0.03em',
+                    lineHeight: '26px',
+                  }}
+                >
+                  {value}
+                </span>
+              </div>
+            )}
+            {scaleCaption !== '' && (
+              <div
+                data-testid={`metric-range-${id}`}
+                title={scaleCaption}
+                style={{
+                  color: textMuted,
+                  fontSize: type.micro,
+                  fontFamily: fontMono,
+                  lineHeight: '15px',
+                  fontVariantNumeric: 'tabular-nums',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                }}
+              >
+                {scaleCaption}
+              </div>
+            )}
+          </div>
+
+          <div
+            className="metric-default-badges"
+            data-testid={`metric-badges-${id}`}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              alignContent: 'center',
+              gap: '5px 5px',
+              flexWrap: 'wrap',
+              minWidth: 0,
+            }}
+          >
+            {badge}
+          </div>
+
+          <div className="metric-default-drag">
+            {dragHandle}
+          </div>
+        </div>
+
+        {hasChart && (
+          <div
+            data-testid={`metric-chart-${id}`}
+            {...chartMetadata}
+            style={{
+              width: '100%',
+              height: 118,
+              flexShrink: 0,
+              position: 'relative',
+              borderRadius: radius.control,
+              background: `linear-gradient(180deg, ${tint(color, 0.07)}, rgba(0,0,0,0) 68%)`,
+            }}
+          >
+            <Suspense fallback={<ChartLoading height={118} />}>
               <MetricChart
                 data={data}
                 yDomain={yDomain}
                 color={color}
                 secondaryColor={secondaryColor}
                 hasSecondary={hasSecondary}
-                showTimeAxis={false}
+                showTimeAxis
                 label={resolvedChartLabel}
               />
             </Suspense>
-            </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     );
   }
 
-  const scaleCaption = rangeCaption ?? formatPercentRange(listMinMax.min, listMinMax.max);
-  const ChannelIcon = id === 'cpu' ? Cpu : id === 'memory' ? MemoryStick : id === 'network' ? Network : id.startsWith('disk_') ? HardDrive : Monitor;
-
-  // Default and tile views share the same markup.
-  // Tile width is controlled by the parent CSS grid (2-column), not the card itself.
+  // Tile view uses a standardized 5-band vertical anatomy so every hardware
+  // tile aligns its header, primary readout, telemetry badges, chart, and
+  // range footer to the same vertical coordinates — and live value width
+  // changes (e.g. "9 KiB/s" → "38 KiB/s") can never wrap badges into a new
+  // row and shift the chart downward.
   return (
     <div
       className="metric-card"
@@ -318,29 +591,127 @@ export const MetricCard = memo(function MetricCard({
         flexDirection: 'column',
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14, minWidth: 0 }}>
+      {/* Band 1: Fixed-height header (icon + 1-line title / optional 1-line subtitle + drag handle) */}
+      <div
+        data-testid={`metric-header-${id}`}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 10,
+          height: 36,
+          marginBottom: 8,
+          minWidth: 0,
+          flexShrink: 0,
+        }}
+      >
         <span aria-hidden="true" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', width: 30, height: 30, flexShrink: 0, borderRadius: radius.control, color, background: tint(color, 0.12) }}>
           <ChannelIcon size={16} />
         </span>
-        <div style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>
-          <div data-testid={`metric-title-${id}`} style={{ color: textSecondary, fontSize: type.label, fontWeight: 650, lineHeight: 1.4 }}>
+        <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+          <div
+            data-testid={`metric-title-${id}`}
+            title={title}
+            style={{
+              color: textSecondary,
+              fontSize: type.label,
+              fontWeight: 650,
+              lineHeight: '17px',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
             {title}
           </div>
-          {subtitle && <div style={{ color: textMuted, fontSize: type.micro, lineHeight: 1.4 }}>{subtitle}</div>}
+          {subtitle && (
+            <div
+              title={subtitle}
+              style={{
+                color: textMuted,
+                fontSize: type.micro,
+                lineHeight: '15px',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {subtitle}
+            </div>
+          )}
         </div>
         {dragHandle}
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px 14px', marginBottom: 14, minWidth: 0 }}>
+
+      {/* Band 2: Fixed-height primary readout (reserved micro-label slot + single-line big numeral) */}
+      <div
+        data-testid={`metric-value-${id}`}
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: 'flex-end',
+          gap: 2,
+          height: 54,
+          marginBottom: 10,
+          minWidth: 0,
+          flexShrink: 0,
+        }}
+      >
+        <span
+          aria-hidden={valueLabel === undefined || undefined}
+          style={{
+            color: textMuted,
+            fontSize: type.micro,
+            lineHeight: '14px',
+            height: 14,
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {valueLabel !== undefined ? `${valueLabel} ` : ''}
+        </span>
         {value !== '' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0, maxWidth: '100%' }}>
-            {valueLabel !== undefined && <span style={{ color: textMuted, fontSize: type.micro }}>{valueLabel}{' '}</span>}
-            <span style={{ color: textPrimary, fontSize: type.metric, fontWeight: 650, fontFamily: fontMono, fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.035em', lineHeight: 1.1, overflowWrap: 'anywhere' }}>
-              {value}
-            </span>
-          </div>
+          <span
+            data-testid={`metric-primary-${id}`}
+            style={{
+              color: textPrimary,
+              fontSize: type.metric,
+              fontWeight: 650,
+              fontFamily: fontMono,
+              fontVariantNumeric: 'tabular-nums',
+              letterSpacing: '-0.035em',
+              lineHeight: '38px',
+              height: 38,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {value}
+          </span>
         )}
-        {badge && <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%', marginLeft: 'auto' }}>{badge}</div>}
       </div>
+
+      {/* Band 3: Dedicated 2-row telemetry badge strip (decoupled from primary readout so value
+          width churn never forces a wrap or pushes the chart downward) */}
+      <div
+        data-testid={`metric-badges-${id}`}
+        style={{
+          display: 'flex',
+          alignItems: 'flex-start',
+          alignContent: 'flex-start',
+          gap: '6px 5px',
+          flexWrap: 'wrap',
+          minHeight: 50,
+          marginBottom: 12,
+          minWidth: 0,
+          flexShrink: 0,
+        }}
+      >
+        {badge}
+      </div>
+
+      {/* Band 4: Fixed-height chart */}
       {hasChart && (
         <div
           data-testid={`metric-chart-${id}`}
@@ -348,6 +719,7 @@ export const MetricCard = memo(function MetricCard({
           style={{
             width: '100%',
             height: 148,
+            flexShrink: 0,
             position: 'relative',
             borderRadius: radius.control,
             background: `linear-gradient(180deg, ${tint(color, 0.07)}, rgba(0,0,0,0) 65%)`,
@@ -366,22 +738,28 @@ export const MetricCard = memo(function MetricCard({
         </Suspense>
         </div>
       )}
-      {scaleCaption !== '' && (
-        <div
-          data-testid={`metric-range-${id}`}
-          style={{
-            marginTop: 10,
-            color: textMuted,
-            fontSize: type.micro,
-            fontFamily: fontMono,
-            lineHeight: 1.4,
-            fontVariantNumeric: 'tabular-nums',
-            position: 'relative',
-          }}
-        >
-          {scaleCaption}
-        </div>
-      )}
+
+      {/* Band 5: Fixed-height single-line range footer */}
+      <div
+        data-testid={scaleCaption !== '' ? `metric-range-${id}` : undefined}
+        title={scaleCaption || undefined}
+        style={{
+          marginTop: 10,
+          height: 16,
+          lineHeight: '16px',
+          color: textMuted,
+          fontSize: type.micro,
+          fontFamily: fontMono,
+          fontVariantNumeric: 'tabular-nums',
+          position: 'relative',
+          whiteSpace: 'nowrap',
+          overflow: 'hidden',
+          textOverflow: 'ellipsis',
+          flexShrink: 0,
+        }}
+      >
+        {scaleCaption}
+      </div>
     </div>
   );
 });

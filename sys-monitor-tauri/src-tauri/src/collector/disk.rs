@@ -8,7 +8,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Ioctl::{
     PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
-    STORAGE_PROPERTY_QUERY,
+    STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
@@ -19,10 +19,80 @@ use crate::state::OwnedHandle;
 
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x00560000;
 const BUS_TYPE_NVME: u32 = 17;
+const STORAGE_DEVICE_TEMPERATURE_PROPERTY: i32 = 52;
+const TEMPERATURE_DESCRIPTOR_MIN_BYTES: usize = 28;
+const TEMPERATURE_INFO_OFFSET: usize = 24;
+const TEMPERATURE_INFO_STRIDE: usize = 16;
 const MAX_IOCTL_BUFFER_BYTES: usize = 64 * 1024;
 const VOLUME_EXTENT_HEADER_BYTES: usize = 8;
 const DISK_EXTENT_STRIDE_BYTES: usize = 24;
 const STORAGE_DESCRIPTOR_MIN_BYTES: usize = 32;
+
+/// Parse `STORAGE_TEMPERATURE_DATA_DESCRIPTOR` bytes returned by
+/// `IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceTemperatureProperty)` into a
+/// plausible drive temperature in Celsius (rejecting sentinel/invalid readings).
+pub(crate) fn parse_storage_temperature_descriptor(buf: &[u8]) -> Option<f64> {
+    if buf.len() < TEMPERATURE_DESCRIPTOR_MIN_BYTES {
+        return None;
+    }
+    let info_count = u16::from_le_bytes([buf[12], buf[13]]) as usize;
+    if info_count == 0 {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for i in 0..info_count {
+        let entry_start =
+            TEMPERATURE_INFO_OFFSET.checked_add(i.checked_mul(TEMPERATURE_INFO_STRIDE)?)?;
+        let temp_off = entry_start.checked_add(2)?;
+        if temp_off + 2 > buf.len() {
+            break;
+        }
+        let raw = i16::from_le_bytes([buf[temp_off], buf[temp_off + 1]]);
+        // 0x8000 (-32768) is Windows' "not reported" sentinel; filter implausible bounds.
+        if raw > 0 && raw <= 125 {
+            let temp_c = raw as f64;
+            best = Some(best.map_or(temp_c, |cur| cur.max(temp_c)));
+        }
+    }
+    best
+}
+
+/// Query live physical drive temperature in Celsius via non-admin Win32
+/// `IOCTL_STORAGE_QUERY_PROPERTY(StorageDeviceTemperatureProperty)` using
+/// `dwDesiredAccess = 0`. Returns `None` if unsupported by the drive/bus.
+fn query_physical_drive_temp_c(disk_number: u32) -> Option<f64> {
+    let path = format!(r"\\.\PhysicalDrive{disk_number}");
+    let handle = open_device_zero_access(&path)?;
+
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: STORAGE_PROPERTY_ID(STORAGE_DEVICE_TEMPERATURE_PROPERTY),
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+
+    let mut buf = [0u64; 64]; // 512 bytes (8-byte aligned)
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: `handle.0` is an open PhysicalDrive HANDLE owned by `OwnedHandle`,
+    // `query` is initialized `STORAGE_PROPERTY_QUERY`, `buf` is 8-byte aligned
+    // 512-byte output buffer, and `bytes_returned` bounds all subsequent reads.
+    let res = unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&query as *const STORAGE_PROPERTY_QUERY).cast::<c_void>()),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            (buf.len() * 8) as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+    if res.is_err() {
+        return None;
+    }
+    let valid_len = (bytes_returned as usize).min(buf.len() * 8);
+    parse_storage_temperature_descriptor(&u64_slice_as_bytes(&buf)[..valid_len])
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StorageDeviceInfo {
@@ -398,10 +468,12 @@ pub fn disk_display_name(
 
 // ── DISK HELPERS ─────────────────────────────────────────────────────────────
 
-/// A sysinfo disk's kind and display name, keyed by drive letter.
+/// A sysinfo disk's kind, display name, and space totals, keyed by drive letter.
 struct DriveLetterInfo {
     kind: sysinfo::DiskKind,
     name: String,
+    total_bytes: u64,
+    avail_bytes: u64,
 }
 
 /// Extract a drive letter (e.g. "C:") ONLY from a root drive mount point
@@ -436,6 +508,8 @@ fn known_drive_letters(disks: &sysinfo::Disks) -> HashMap<String, DriveLetterInf
                 DriveLetterInfo {
                     kind: d.kind(),
                     name: d.name().to_string_lossy().to_string(),
+                    total_bytes: d.total_space(),
+                    avail_bytes: d.available_space(),
                 },
             );
         }
@@ -523,6 +597,13 @@ fn query_disk_response_time(pdh: &crate::state::PdhHandles) -> HashMap<String, f
     query_pdh_counter_array(pdh.disk_response_counter)
 }
 
+/// Read \PhysicalDisk(*)\Disk Transfers/sec (IOPS). Skips _Total.
+fn query_disk_iops(pdh: &crate::state::PdhHandles) -> HashMap<String, f64> {
+    query_pdh_counter_array(pdh.disk_iops_counter)
+}
+
+const DISK_TEMP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Read a PDH counter array into instance_name -> value map.
 fn query_pdh_counter_array(
     counter: Option<windows::Win32::System::Performance::PDH_HCOUNTER>,
@@ -543,6 +624,10 @@ pub struct PollDiskResult {
     pub read_mb_s: HashMap<String, f64>,
     pub write_mb_s: HashMap<String, f64>,
     pub avg_response_ms: HashMap<String, f64>,
+    pub iops: HashMap<String, f64>,
+    pub temp_c: HashMap<String, f64>,
+    pub used_gb: HashMap<String, f64>,
+    pub total_gb: HashMap<String, f64>,
     pub display_order: Vec<String>,
     pub read_failed: bool,
 }
@@ -595,19 +680,31 @@ pub fn physical_disk_list(
     result
 }
 
-/// Read disk metrics from PDH and sysinfo. Returns raw values for commit — no history writes.
-pub fn poll_disk(disks: &mut sysinfo::Disks, pdh: &crate::state::PdhHandles) -> PollDiskResult {
+/// Read disk metrics from PDH, sysinfo, and cached non-admin NVMe temperature
+/// IOCTLs. Returns raw values for commit — no history writes.
+pub fn poll_disk(
+    disks: &mut sysinfo::Disks,
+    pdh: &crate::state::PdhHandles,
+    temp_cache: &mut Option<(std::time::Instant, HashMap<u32, f64>)>,
+) -> PollDiskResult {
+    const BYTES_TO_GB: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0);
     disks.refresh(true);
 
     let known = known_drive_letters(disks);
 
     let (readings, writings) = query_disk_read_write(pdh);
     let response_times = query_disk_response_time(pdh);
+    let iops_map = query_disk_iops(pdh);
 
     let mut disk_active = HashMap::new();
     let mut disk_read_mb_s = HashMap::new();
     let mut disk_write_mb_s = HashMap::new();
     let mut disk_avg_response_ms = HashMap::new();
+    let mut disk_iops = HashMap::new();
+    let mut disk_temp_c = HashMap::new();
+    let mut disk_used_gb = HashMap::new();
+    let mut disk_total_gb = HashMap::new();
+    let mut disk_drive_indices: Vec<(String, u32)> = Vec::new();
     let mut disk_display_order = Vec::new();
     let Some(activity) = query_disk_active_time(pdh) else {
         return PollDiskResult {
@@ -633,9 +730,58 @@ pub fn poll_disk(disks: &mut sysinfo::Disks, pdh: &crate::state::PdhHandles) -> 
         if let Some(write_mb) = writings.get(&instance_name) {
             disk_write_mb_s.insert(disk_key.clone(), *write_mb);
         }
-
         if let Some(secs) = response_times.get(&instance_name) {
             disk_avg_response_ms.insert(disk_key.clone(), secs * 1000.0);
+        }
+        if let Some(transfers) = iops_map.get(&instance_name) {
+            disk_iops.insert(disk_key.clone(), *transfers);
+        }
+        if let Some(drive_idx) = pdh_instance_to_drive_index(&instance_name) {
+            disk_drive_indices.push((disk_key.clone(), drive_idx));
+        }
+
+        let mut total_bytes = 0u64;
+        let mut used_bytes = 0u64;
+        for letter in &mapped_letters {
+            if let Some(info) = known.get(letter) {
+                total_bytes = total_bytes.saturating_add(info.total_bytes);
+                used_bytes =
+                    used_bytes.saturating_add(info.total_bytes.saturating_sub(info.avail_bytes));
+            }
+        }
+        if total_bytes > 0 {
+            disk_used_gb.insert(disk_key.clone(), used_bytes as f64 * BYTES_TO_GB);
+            disk_total_gb.insert(disk_key.clone(), total_bytes as f64 * BYTES_TO_GB);
+        }
+    }
+
+    let now = std::time::Instant::now();
+    // Defer the initial drive-temperature IOCTL pass by 1 full tick so Tick 0
+    // never stacks PhysicalDrive DeviceIoControl latency onto cold WMI/NVML init.
+    if temp_cache.is_none() {
+        let seeded_at = now
+            .checked_sub(DISK_TEMP_CACHE_TTL.saturating_sub(std::time::Duration::from_secs(1)))
+            .unwrap_or(now);
+        *temp_cache = Some((seeded_at, HashMap::new()));
+    } else if temp_cache
+        .as_ref()
+        .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= DISK_TEMP_CACHE_TTL)
+    {
+        let mut queried = HashMap::new();
+        for &(_, drive_idx) in &disk_drive_indices {
+            if let std::collections::hash_map::Entry::Vacant(slot) = queried.entry(drive_idx) {
+                if let Some(temp_c) = query_physical_drive_temp_c(drive_idx) {
+                    slot.insert(temp_c);
+                }
+            }
+        }
+        *temp_cache = Some((now, queried));
+    }
+    if let Some((_, cached_temps)) = temp_cache.as_ref() {
+        for (disk_key, drive_idx) in &disk_drive_indices {
+            if let Some(&temp_c) = cached_temps.get(drive_idx) {
+                disk_temp_c.insert(disk_key.clone(), temp_c);
+            }
         }
     }
 
@@ -659,6 +805,10 @@ pub fn poll_disk(disks: &mut sysinfo::Disks, pdh: &crate::state::PdhHandles) -> 
         read_mb_s: disk_read_mb_s,
         write_mb_s: disk_write_mb_s,
         avg_response_ms: disk_avg_response_ms,
+        iops: disk_iops,
+        temp_c: disk_temp_c,
+        used_gb: disk_used_gb,
+        total_gb: disk_total_gb,
         display_order: disk_display_order,
         read_failed: false,
     }
@@ -786,6 +936,8 @@ mod tests {
                     DriveLetterInfo {
                         kind: *kind,
                         name: name.to_string(),
+                        total_bytes: 0,
+                        avail_bytes: 0,
                     },
                 )
             })
@@ -799,6 +951,26 @@ mod tests {
             instance_to_known_letters("0 C:", &known),
             Some(vec!["C:".to_string()])
         );
+    }
+
+    #[test]
+    fn test_parse_storage_temperature_descriptor_real_nvme_and_sentinels() {
+        // Real STORAGE_TEMPERATURE_DATA_DESCRIPTOR observed from WD_BLACK SN850X (51 °C).
+        let raw: [u8; 40] = [
+            0x28, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x80, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x00,
+            0x5A, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(parse_storage_temperature_descriptor(&raw), Some(51.0));
+
+        // 0x8000 sentinel (-32768) is ignored.
+        let mut sentinel = raw;
+        sentinel[26] = 0x00;
+        sentinel[27] = 0x80;
+        assert_eq!(parse_storage_temperature_descriptor(&sentinel), None);
+
+        // Short buffer returns None.
+        assert_eq!(parse_storage_temperature_descriptor(&raw[..16]), None);
     }
 
     #[test]

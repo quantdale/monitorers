@@ -13,7 +13,7 @@ pub use disk::{
 };
 pub use gpu::is_nvidia_gpu;
 pub use gpu::query_gpu_utilization_pdh;
-pub use gpu::{enumerate_gpu_adapters, GpuAdapterCatalog, GpuPollEntry};
+pub use gpu::{enumerate_gpu_adapters, GpuAdapterCatalog, GpuMemoryTelemetry, GpuPollEntry};
 #[cfg(all(feature = "nvapi", not(feature = "nvml")))]
 pub use nvidia::query_nvidia_gpu_temp;
 pub use run_loop::{
@@ -73,59 +73,106 @@ pub fn new_pdh_gpu_query() -> Option<crate::state::PdhHandles> {
             return None;
         }
 
-        // GPU engine counter (all engine types) — non-fatal if it fails (disk counters are independent).
-        let path_3d = windows::core::w!(r"\GPU Engine(*)\Utilization Percentage");
-        let mut counter_3d = PDH_HCOUNTER::default();
-        let gpu_3d_counter = if PdhAddEnglishCounterW(query, path_3d, 0, &mut counter_3d) == 0 {
-            Some(counter_3d)
-        } else {
-            eprintln!("[PDH] Failed to add GPU 3D counter — GPU metrics unavailable.");
-            None
+        let add_opt = |q: PDH_HQUERY, path: windows::core::PCWSTR| -> Option<PDH_HCOUNTER> {
+            let mut counter = PDH_HCOUNTER::default();
+            if PdhAddEnglishCounterW(q, path, 0, &mut counter) == 0 {
+                Some(counter)
+            } else {
+                None
+            }
         };
 
-        // Disk % Idle Time added to the same query as GPU so one
-        // PdhCollectQueryData snapshots both domains atomically.
-        // active% = 100 - idle%  (inverted in query_disk_active_time).
-        let path_disk_active = windows::core::w!(r"\PhysicalDisk(*)\% Idle Time");
-        let mut counter_disk_active = PDH_HCOUNTER::default();
-        let counter_disk_opt =
-            if PdhAddEnglishCounterW(query, path_disk_active, 0, &mut counter_disk_active) == 0 {
-                Some(counter_disk_active)
-            } else {
-                eprintln!("[PDH] Failed to add disk idle time counter.");
-                None
-            };
+        // GPU engine counter (all engine types) — non-fatal if unavailable.
+        let gpu_3d_counter = add_opt(
+            query,
+            windows::core::w!(r"\GPU Engine(*)\Utilization Percentage"),
+        );
+        if gpu_3d_counter.is_none() {
+            eprintln!("[PDH] Failed to add GPU 3D counter — GPU metrics unavailable.");
+        }
 
-        let path_disk_read = windows::core::w!(r"\PhysicalDisk(*)\Disk Read Bytes/sec");
-        let mut counter_disk_read = PDH_HCOUNTER::default();
-        let counter_disk_read_opt =
-            if PdhAddEnglishCounterW(query, path_disk_read, 0, &mut counter_disk_read) == 0 {
-                Some(counter_disk_read)
-            } else {
-                eprintln!("[PDH] Failed to add disk read bytes/sec counter.");
-                None
-            };
+        // Separate 1 Hz-only query for `\GPU Adapter Memory(*)` so 250 ms
+        // scalar ticks never pay WDDM memory-accounting overhead.
+        let mut raw_mem_query = PDH_HQUERY::default();
+        let (
+            gpu_mem_query,
+            gpu_dedicated_mem_counter,
+            gpu_shared_mem_counter,
+            gpu_committed_mem_counter,
+        ) = if PdhOpenQueryW(None, 0, &mut raw_mem_query) == 0 {
+            let ded = add_opt(
+                raw_mem_query,
+                windows::core::w!(r"\GPU Adapter Memory(*)\Dedicated Usage"),
+            );
+            let shr = add_opt(
+                raw_mem_query,
+                windows::core::w!(r"\GPU Adapter Memory(*)\Shared Usage"),
+            );
+            let com = add_opt(
+                raw_mem_query,
+                windows::core::w!(r"\GPU Adapter Memory(*)\Total Committed"),
+            );
+            (Some(raw_mem_query), ded, shr, com)
+        } else {
+            (None, None, None, None)
+        };
 
-        let path_disk_write = windows::core::w!(r"\PhysicalDisk(*)\Disk Write Bytes/sec");
-        let mut counter_disk_write = PDH_HCOUNTER::default();
-        let counter_disk_write_opt =
-            if PdhAddEnglishCounterW(query, path_disk_write, 0, &mut counter_disk_write) == 0 {
-                Some(counter_disk_write)
-            } else {
-                eprintln!("[PDH] Failed to add disk write bytes/sec counter.");
-                None
-            };
+        // Disk counters added to the same query so one PdhCollectQueryData
+        // snapshots GPU, disk, CPU, and memory counters atomically.
+        let counter_disk_opt = add_opt(query, windows::core::w!(r"\PhysicalDisk(*)\% Idle Time"));
+        if counter_disk_opt.is_none() {
+            eprintln!("[PDH] Failed to add disk idle time counter.");
+        }
+        let counter_disk_read_opt = add_opt(
+            query,
+            windows::core::w!(r"\PhysicalDisk(*)\Disk Read Bytes/sec"),
+        );
+        let counter_disk_write_opt = add_opt(
+            query,
+            windows::core::w!(r"\PhysicalDisk(*)\Disk Write Bytes/sec"),
+        );
+        let counter_disk_response_opt = add_opt(
+            query,
+            windows::core::w!(r"\PhysicalDisk(*)\Avg. Disk sec/Transfer"),
+        );
+        let disk_iops_counter = add_opt(
+            query,
+            windows::core::w!(r"\PhysicalDisk(*)\Disk Transfers/sec"),
+        );
 
-        let path_disk_response = windows::core::w!(r"\PhysicalDisk(*)\Avg. Disk sec/Transfer");
-        let mut counter_disk_response = PDH_HCOUNTER::default();
-        let counter_disk_response_opt =
-            if PdhAddEnglishCounterW(query, path_disk_response, 0, &mut counter_disk_response) == 0
-            {
-                Some(counter_disk_response)
-            } else {
-                eprintln!("[PDH] Failed to add disk avg response time counter.");
-                None
-            };
+        // CPU telemetry counters (boost speed, kernel %, context switches).
+        let cpu_freq_counter = add_opt(
+            query,
+            windows::core::w!(r"\Processor Information(_Total)\Processor Frequency"),
+        );
+        let cpu_perf_pct_counter = add_opt(
+            query,
+            windows::core::w!(r"\Processor Information(_Total)\% Processor Performance"),
+        );
+        let cpu_kernel_pct_counter = add_opt(
+            query,
+            windows::core::w!(r"\Processor Information(_Total)\% Privileged Time"),
+        );
+        let cpu_ctx_switches_counter =
+            add_opt(query, windows::core::w!(r"\System\Context Switches/sec"));
+
+        // Memory cache counters (Standby + Modified page lists).
+        let mem_standby_core_counter = add_opt(
+            query,
+            windows::core::w!(r"\Memory\Standby Cache Core Bytes"),
+        );
+        let mem_standby_normal_counter = add_opt(
+            query,
+            windows::core::w!(r"\Memory\Standby Cache Normal Priority Bytes"),
+        );
+        let mem_standby_reserve_counter = add_opt(
+            query,
+            windows::core::w!(r"\Memory\Standby Cache Reserve Bytes"),
+        );
+        let mem_modified_counter = add_opt(
+            query,
+            windows::core::w!(r"\Memory\Modified Page List Bytes"),
+        );
 
         // First collect — establishes the baseline (value₁). Real readings
         // start on the second poll. The first result is always 0%, by design.
@@ -142,11 +189,24 @@ pub fn new_pdh_gpu_query() -> Option<crate::state::PdhHandles> {
         }
         Some(crate::state::PdhHandles {
             query: Some(query),
+            gpu_mem_query,
             gpu_3d_counter,
+            gpu_dedicated_mem_counter,
+            gpu_shared_mem_counter,
+            gpu_committed_mem_counter,
             disk_active_counter: counter_disk_opt,
             disk_read_counter: counter_disk_read_opt,
             disk_write_counter: counter_disk_write_opt,
             disk_response_counter: counter_disk_response_opt,
+            disk_iops_counter,
+            cpu_freq_counter,
+            cpu_perf_pct_counter,
+            cpu_kernel_pct_counter,
+            cpu_ctx_switches_counter,
+            mem_standby_core_counter,
+            mem_standby_normal_counter,
+            mem_standby_reserve_counter,
+            mem_modified_counter,
         })
     }
 }
@@ -226,13 +286,19 @@ pub fn poll(
     // CPU
     collector.system.refresh_cpu_usage();
     let cpu_usage = collector.system.global_cpu_usage().clamp(0.0, 100.0_f32) as f64;
+    let sysinfo_avg_mhz = {
+        let cpus = collector.system.cpus();
+        let sum: u64 = cpus.iter().map(|c| c.frequency()).sum();
+        (!cpus.is_empty() && sum > 0).then(|| sum as f64 / cpus.len() as f64)
+    };
 
     let cpu_temp_c = query_cpu_temp_cached(&mut collector.cpu_temp_cache, wmi_con);
 
-    // Memory
+    // Memory & OS performance counters (processes, threads, commit, pools)
     collector.system.refresh_memory();
     let used_mem = collector.system.used_memory();
     let total_mem = collector.system.total_memory();
+    let avail_mem = collector.system.available_memory();
     let mem_pct = if total_mem > 0 {
         (used_mem as f64 / total_mem as f64) * 100.0
     } else {
@@ -240,6 +306,8 @@ pub fn poll(
     };
     let mem_used_gb = used_mem as f64 / (1024.0 * 1024.0 * 1024.0);
     let mem_total_gb = total_mem as f64 / (1024.0 * 1024.0 * 1024.0);
+    let mem_avail_gb = (total_mem > 0).then_some(avail_mem as f64 / (1024.0 * 1024.0 * 1024.0));
+    let os_perf = cpu::query_os_perf_counters();
 
     // Self-process overhead (1 Hz full tick, Win32 PDH/sysinfo-free)
     let overhead = collector.self_overhead.sample();
@@ -269,10 +337,38 @@ pub fn poll(
     let net_recv_kib_s = normalize_network_rate(total_recv_bytes, refresh_elapsed);
     let net_sent_kib_s = normalize_network_rate(total_sent_bytes, refresh_elapsed);
 
-    // Single PdhCollectQueryData call covers both GPU and disk counters.
+    // Single PdhCollectQueryData call covers GPU, disk, CPU, and memory cache counters.
     let pdh_collected_ok = collect_pdh(collector);
+    let pdh_scalar = |counter: Option<PDH_HCOUNTER>| -> Option<f64> {
+        pdh_collected_ok
+            .then(|| counter.and_then(crate::pdh::read_pdh_counter_value))
+            .flatten()
+    };
+    let cpu_freq_ghz = cpu::compute_cpu_freq_ghz(
+        pdh_scalar(collector.pdh.cpu_freq_counter),
+        pdh_scalar(collector.pdh.cpu_perf_pct_counter),
+        sysinfo_avg_mhz,
+    );
+    let cpu_kernel_pct =
+        pdh_scalar(collector.pdh.cpu_kernel_pct_counter).map(|v| v.clamp(0.0, 100.0));
+    let cpu_ctx_switches_per_sec =
+        pdh_scalar(collector.pdh.cpu_ctx_switches_counter).filter(|v| *v >= 0.0);
+    let mem_cached_gb = cpu::compute_mem_cached_gb(
+        [
+            pdh_scalar(collector.pdh.mem_standby_core_counter),
+            pdh_scalar(collector.pdh.mem_standby_normal_counter),
+            pdh_scalar(collector.pdh.mem_standby_reserve_counter),
+            pdh_scalar(collector.pdh.mem_modified_counter),
+        ],
+        os_perf.system_cache_gb,
+    );
+
     let disk = if pdh_collected_ok {
-        disk::poll_disk(&mut collector.sysinfo_disks, &collector.pdh)
+        disk::poll_disk(
+            &mut collector.sysinfo_disks,
+            &collector.pdh,
+            &mut collector.disk_temp_cache,
+        )
     } else {
         disk::PollDiskResult {
             read_failed: true,
@@ -288,15 +384,39 @@ pub fn poll(
         &mut collector.gpu_adapters_last_refresh,
     );
     let gpu_read_failed = gpu_updates.is_none();
-    let gpu_updates = gpu_updates.unwrap_or_default();
+    let mut gpu_updates = gpu_updates.unwrap_or_default();
+    if !gpu_read_failed {
+        if let Some(mem_query) = collector.pdh.gpu_mem_query {
+            // SAFETY: `mem_query` is a valid owned PDH_HQUERY handle created in
+            // `new_pdh_gpu_query` and closed on `PdhHandles::drop`.
+            if unsafe { PdhCollectQueryData(mem_query) == 0 } {
+                gpu::enrich_gpu_memory_pdh(
+                    &collector.pdh,
+                    collector.gpu_adapters.as_ref(),
+                    &mut gpu_updates,
+                );
+            }
+        }
+    }
 
     let nvidia_telemetry = poll_nvidia_telemetry(collector, &gpu_updates, true);
 
     crate::state::RawPoll {
         cpu_usage,
         cpu_temp_c,
+        cpu_freq_ghz,
+        cpu_kernel_pct,
+        cpu_processes: os_perf.processes,
+        cpu_threads: os_perf.threads,
+        cpu_ctx_switches_per_sec,
         mem_used_gb,
         mem_total_gb,
+        mem_avail_gb,
+        mem_commit_used_gb: os_perf.commit_used_gb,
+        mem_commit_limit_gb: os_perf.commit_limit_gb,
+        mem_cached_gb,
+        mem_pool_paged_gb: os_perf.pool_paged_gb,
+        mem_pool_nonpaged_gb: os_perf.pool_nonpaged_gb,
         mem_pct,
         gpu_updates,
         gpu_read_failed,
@@ -310,6 +430,10 @@ pub fn poll(
         disk_read_mb_s: disk.read_mb_s,
         disk_write_mb_s: disk.write_mb_s,
         disk_avg_response_ms: disk.avg_response_ms,
+        disk_iops: disk.iops,
+        disk_temp_c: disk.temp_c,
+        disk_used_gb: disk.used_gb,
+        disk_total_gb: disk.total_gb,
         disk_display_order: disk.display_order,
         pdh_ok: pdh_collected_ok,
         net_recv_kib_s,
@@ -441,6 +565,11 @@ pub(crate) fn poll_nvidia_telemetry(
 pub fn commit_cpu(store: &mut crate::state::HistoryStore, poll: &crate::state::RawPoll) {
     push_history(&mut store.cpu_history, poll.cpu_usage, MAX_HISTORY);
     store.cpu_temp_c = poll.cpu_temp_c;
+    store.cpu_freq_ghz = poll.cpu_freq_ghz;
+    store.cpu_kernel_pct = poll.cpu_kernel_pct;
+    store.cpu_processes = poll.cpu_processes;
+    store.cpu_threads = poll.cpu_threads;
+    store.cpu_ctx_switches_per_sec = poll.cpu_ctx_switches_per_sec;
     store.cpu_latest = Some(poll.cpu_usage);
     store.self_cpu_pct = poll.self_cpu_pct;
     store.self_ram_mb = poll.self_ram_mb;
@@ -497,6 +626,16 @@ pub fn commit_gpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
         push_history(&mut hist, util, MAX_HISTORY);
         next_entries.push((key.clone(), display_name.clone(), hist));
         store.gpu_vendors.insert(key.clone(), entry.vendor.clone());
+        if let Some(v) = entry.engine_3d_pct {
+            store.gpu_engine_3d_pct.insert(key.clone(), v);
+        }
+        if let Some(v) = entry.engine_video_pct {
+            store.gpu_engine_video_pct.insert(key.clone(), v);
+        }
+        if let Some(v) = entry.engine_copy_pct {
+            store.gpu_engine_copy_pct.insert(key.clone(), v);
+        }
+        store.gpu_memory.insert(key.clone(), entry.memory);
         if let Some(value) = util.or_else(|| store.gpu_latest.get(key).copied()) {
             next_latest.insert(key.clone(), value);
         }
@@ -520,6 +659,10 @@ pub fn commit_gpu(store: &mut crate::state::HistoryStore, poll: &crate::state::R
             if *miss >= PRUNE_MISS_THRESHOLD {
                 store.gpu_miss_count.remove(&key);
                 store.gpu_vendors.remove(&key);
+                store.gpu_engine_3d_pct.remove(&key);
+                store.gpu_engine_video_pct.remove(&key);
+                store.gpu_engine_copy_pct.remove(&key);
+                store.gpu_memory.remove(&key);
             } else {
                 push_history(&mut hist, None, MAX_HISTORY);
                 if let Some(v) = store.gpu_latest.get(&key) {
@@ -587,6 +730,12 @@ pub fn commit_disk_network(store: &mut crate::state::HistoryStore, poll: &crate:
     );
     store.mem_used_gb = poll.mem_used_gb;
     store.mem_total_gb = poll.mem_total_gb;
+    store.mem_avail_gb = poll.mem_avail_gb;
+    store.mem_commit_used_gb = poll.mem_commit_used_gb;
+    store.mem_commit_limit_gb = poll.mem_commit_limit_gb;
+    store.mem_cached_gb = poll.mem_cached_gb;
+    store.mem_pool_paged_gb = poll.mem_pool_paged_gb;
+    store.mem_pool_nonpaged_gb = poll.mem_pool_nonpaged_gb;
     push_history(
         &mut store.net_recv_history,
         poll.net_recv_kib_s,
@@ -612,6 +761,10 @@ pub fn commit_disk_network(store: &mut crate::state::HistoryStore, poll: &crate:
         store.disk_read_mb_s = poll.disk_read_mb_s.clone();
         store.disk_write_mb_s = poll.disk_write_mb_s.clone();
         store.disk_avg_response_ms = poll.disk_avg_response_ms.clone();
+        store.disk_iops = poll.disk_iops.clone();
+        store.disk_temp_c = poll.disk_temp_c.clone();
+        store.disk_used_gb = poll.disk_used_gb.clone();
+        store.disk_total_gb = poll.disk_total_gb.clone();
 
         // Ghost pruning with a grace window. `poll_disk` rebuilds the display
         // order from the live PDH instance list every full tick, so a disk absent
@@ -650,12 +803,17 @@ pub fn commit_disk_network(store: &mut crate::state::HistoryStore, poll: &crate:
                 store.disk_read_mb_s.remove(key);
                 store.disk_write_mb_s.remove(key);
                 store.disk_avg_response_ms.remove(key);
+                store.disk_iops.remove(key);
+                store.disk_temp_c.remove(key);
+                store.disk_used_gb.remove(key);
+                store.disk_total_gb.remove(key);
             }
         }
     } else {
         store.disk_read_mb_s.clear();
         store.disk_write_mb_s.clear();
         store.disk_avg_response_ms.clear();
+        store.disk_iops.clear();
     }
     for (key, history) in &mut store.disk_active_histories {
         let value = (poll.pdh_ok && !poll.disk_read_failed)
@@ -681,6 +839,10 @@ mod tests {
             vendor: crate::hardware::GpuVendor::Unknown,
             kind: crate::hardware::GpuKind::Unknown,
             util,
+            engine_3d_pct: None,
+            engine_video_pct: None,
+            engine_copy_pct: None,
+            memory: GpuMemoryTelemetry::default(),
         }
     }
 

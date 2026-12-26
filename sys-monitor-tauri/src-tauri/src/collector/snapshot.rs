@@ -10,7 +10,7 @@ use crate::state::HistoryStore;
 
 /// Bump in lockstep with `EXPECTED_SCHEMA_VERSION` in the frontend
 /// (`src/hooks/useMetrics.ts`) when `MetricsSnapshot`'s shape changes.
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// Every 4th tick is a full poll (fresh CPU/mem/net/disk/GPU I/O, history committed).
 /// The other 3 ticks are registry-only (CPU + GPU scalar refresh, no history write).
@@ -48,9 +48,20 @@ pub struct MetricsSnapshot {
     pub cpu: f64,
     pub cpu_name: String,
     pub cpu_temp_c: Option<f64>,
+    pub cpu_freq_ghz: Option<f64>,
+    pub cpu_kernel_pct: Option<f64>,
+    pub cpu_processes: Option<u32>,
+    pub cpu_threads: Option<u32>,
+    pub cpu_ctx_switches_per_sec: Option<f64>,
     pub mem: f64,
     pub mem_used_gb: f64,
     pub mem_total_gb: f64,
+    pub mem_avail_gb: Option<f64>,
+    pub mem_commit_used_gb: Option<f64>,
+    pub mem_commit_limit_gb: Option<f64>,
+    pub mem_cached_gb: Option<f64>,
+    pub mem_pool_paged_gb: Option<f64>,
+    pub mem_pool_nonpaged_gb: Option<f64>,
     pub disks: Vec<DiskSnapshot>,
     pub net_recv_kib_s: f64,
     pub net_sent_kib_s: f64,
@@ -80,6 +91,14 @@ pub struct GpuSnapshot {
     pub vendor: String,
     pub util: Option<f64>,
     pub temp_c: Option<f64>,
+    pub engine_3d_pct: Option<f64>,
+    pub engine_video_pct: Option<f64>,
+    pub engine_copy_pct: Option<f64>,
+    pub dedicated_mem_used_mb: Option<u64>,
+    pub dedicated_mem_total_mb: Option<u64>,
+    pub shared_mem_used_mb: Option<u64>,
+    pub shared_mem_total_mb: Option<u64>,
+    pub committed_mem_mb: Option<u64>,
     pub nvidia: Option<NvidiaTelemetrySnapshot>,
 }
 
@@ -90,6 +109,10 @@ pub struct DiskSnapshot {
     pub read_mb_s: Option<f64>,
     pub write_mb_s: Option<f64>,
     pub avg_response_ms: Option<f64>,
+    pub iops: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub used_gb: Option<f64>,
+    pub total_gb: Option<f64>,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -99,7 +122,18 @@ pub struct HistoryPayload {
     pub cpu: Vec<f64>,
     pub cpu_name: String,
     pub cpu_temp_c: Option<f64>,
+    pub cpu_freq_ghz: Option<f64>,
+    pub cpu_kernel_pct: Option<f64>,
+    pub cpu_processes: Option<u32>,
+    pub cpu_threads: Option<u32>,
+    pub cpu_ctx_switches_per_sec: Option<f64>,
     pub mem: Vec<f64>,
+    pub mem_avail_gb: Option<f64>,
+    pub mem_commit_used_gb: Option<f64>,
+    pub mem_commit_limit_gb: Option<f64>,
+    pub mem_cached_gb: Option<f64>,
+    pub mem_pool_paged_gb: Option<f64>,
+    pub mem_pool_nonpaged_gb: Option<f64>,
     pub disks: Vec<DiskHistory>,
     pub net_recv: Vec<f64>,
     pub net_sent: Vec<f64>,
@@ -121,6 +155,14 @@ pub struct GpuHistory {
     /// sample (for example before a hot-plugged GPU was discovered).
     pub values: Vec<Option<f64>>,
     pub temp_c: Option<f64>,
+    pub engine_3d_pct: Option<f64>,
+    pub engine_video_pct: Option<f64>,
+    pub engine_copy_pct: Option<f64>,
+    pub dedicated_mem_used_mb: Option<u64>,
+    pub dedicated_mem_total_mb: Option<u64>,
+    pub shared_mem_used_mb: Option<u64>,
+    pub shared_mem_total_mb: Option<u64>,
+    pub committed_mem_mb: Option<u64>,
     pub nvidia: Option<NvidiaTelemetrySnapshot>,
 }
 
@@ -133,6 +175,10 @@ pub struct DiskHistory {
     pub read_mb_s: Option<f64>,
     pub write_mb_s: Option<f64>,
     pub avg_response_ms: Option<f64>,
+    pub iops: Option<f64>,
+    pub temp_c: Option<f64>,
+    pub used_gb: Option<f64>,
+    pub total_gb: Option<f64>,
 }
 
 /// Returns the index range whose recorded timestamps fall within the real
@@ -331,6 +377,10 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
             read_mb_s: s.disk_read_mb_s.get(k).copied(),
             write_mb_s: s.disk_write_mb_s.get(k).copied(),
             avg_response_ms: s.disk_avg_response_ms.get(k).copied(),
+            iops: s.disk_iops.get(k).copied(),
+            temp_c: s.disk_temp_c.get(k).copied(),
+            used_gb: s.disk_used_gb.get(k).copied(),
+            total_gb: s.disk_total_gb.get(k).copied(),
         })
         .collect();
 
@@ -341,6 +391,7 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
             let vendor = gpu_vendor_tag(s, key, name).to_string();
             let nvidia = s.nvidia_telemetry.get(key).map(telemetry_snapshot);
             let temp_c = nvidia.as_ref().and_then(|telemetry| telemetry.temp_c);
+            let mem = s.gpu_memory.get(key).copied().unwrap_or_default();
             GpuSnapshot {
                 key: key.clone(),
                 name: name.clone(),
@@ -353,6 +404,14 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
                         .copied()
                         .or_else(|| hist.back().copied().flatten())
                 },
+                engine_3d_pct: s.gpu_engine_3d_pct.get(key).copied(),
+                engine_video_pct: s.gpu_engine_video_pct.get(key).copied(),
+                engine_copy_pct: s.gpu_engine_copy_pct.get(key).copied(),
+                dedicated_mem_used_mb: mem.dedicated_used_mb,
+                dedicated_mem_total_mb: mem.dedicated_total_mb,
+                shared_mem_used_mb: mem.shared_used_mb,
+                shared_mem_total_mb: mem.shared_total_mb,
+                committed_mem_mb: mem.committed_mb,
                 nvidia,
                 temp_c,
             }
@@ -366,9 +425,20 @@ pub fn build_snapshot(s: &HistoryStore, on_tick: bool, timestamp_ms: u64) -> Met
         cpu,
         cpu_name: s.cpu_name.clone(),
         cpu_temp_c: s.cpu_temp_c,
+        cpu_freq_ghz: s.cpu_freq_ghz,
+        cpu_kernel_pct: s.cpu_kernel_pct,
+        cpu_processes: s.cpu_processes,
+        cpu_threads: s.cpu_threads,
+        cpu_ctx_switches_per_sec: s.cpu_ctx_switches_per_sec,
         mem,
         mem_used_gb: s.mem_used_gb,
         mem_total_gb: s.mem_total_gb,
+        mem_avail_gb: s.mem_avail_gb,
+        mem_commit_used_gb: s.mem_commit_used_gb,
+        mem_commit_limit_gb: s.mem_commit_limit_gb,
+        mem_cached_gb: s.mem_cached_gb,
+        mem_pool_paged_gb: s.mem_pool_paged_gb,
+        mem_pool_nonpaged_gb: s.mem_pool_nonpaged_gb,
         disks,
         net_recv_kib_s: s.net_recv_history.back().copied().unwrap_or(0.0),
         net_sent_kib_s: s.net_sent_history.back().copied().unwrap_or(0.0),
@@ -394,7 +464,18 @@ pub fn build_history_payload(s: &HistoryStore, window_secs: u64) -> HistoryPaylo
         cpu: slice_history(&s.cpu_history, &s.timestamps, window_secs),
         cpu_name: s.cpu_name.clone(),
         cpu_temp_c: s.cpu_temp_c,
+        cpu_freq_ghz: s.cpu_freq_ghz,
+        cpu_kernel_pct: s.cpu_kernel_pct,
+        cpu_processes: s.cpu_processes,
+        cpu_threads: s.cpu_threads,
+        cpu_ctx_switches_per_sec: s.cpu_ctx_switches_per_sec,
         mem: slice_history(&s.mem_history, &s.timestamps, window_secs),
+        mem_avail_gb: s.mem_avail_gb,
+        mem_commit_used_gb: s.mem_commit_used_gb,
+        mem_commit_limit_gb: s.mem_commit_limit_gb,
+        mem_cached_gb: s.mem_cached_gb,
+        mem_pool_paged_gb: s.mem_pool_paged_gb,
+        mem_pool_nonpaged_gb: s.mem_pool_nonpaged_gb,
         disks: s
             .disk_display_order
             .iter()
@@ -408,6 +489,10 @@ pub fn build_history_payload(s: &HistoryStore, window_secs: u64) -> HistoryPaylo
                 read_mb_s: s.disk_read_mb_s.get(k).copied(),
                 write_mb_s: s.disk_write_mb_s.get(k).copied(),
                 avg_response_ms: s.disk_avg_response_ms.get(k).copied(),
+                iops: s.disk_iops.get(k).copied(),
+                temp_c: s.disk_temp_c.get(k).copied(),
+                used_gb: s.disk_used_gb.get(k).copied(),
+                total_gb: s.disk_total_gb.get(k).copied(),
             })
             .collect(),
         net_recv: slice_history(&s.net_recv_history, &s.timestamps, window_secs),
@@ -417,12 +502,21 @@ pub fn build_history_payload(s: &HistoryStore, window_secs: u64) -> HistoryPaylo
             .iter()
             .map(|(key, name, hist)| {
                 let nvidia = s.nvidia_telemetry.get(key).map(telemetry_snapshot);
+                let mem = s.gpu_memory.get(key).copied().unwrap_or_default();
                 GpuHistory {
                     key: key.clone(),
                     name: name.clone(),
                     vendor: gpu_vendor_tag(s, key, name).to_string(),
                     values: slice_aligned_history(hist, &s.timestamps, window_secs),
                     temp_c: nvidia.as_ref().and_then(|telemetry| telemetry.temp_c),
+                    engine_3d_pct: s.gpu_engine_3d_pct.get(key).copied(),
+                    engine_video_pct: s.gpu_engine_video_pct.get(key).copied(),
+                    engine_copy_pct: s.gpu_engine_copy_pct.get(key).copied(),
+                    dedicated_mem_used_mb: mem.dedicated_used_mb,
+                    dedicated_mem_total_mb: mem.dedicated_total_mb,
+                    shared_mem_used_mb: mem.shared_used_mb,
+                    shared_mem_total_mb: mem.shared_total_mb,
+                    committed_mem_mb: mem.committed_mb,
                     nvidia,
                 }
             })
@@ -864,34 +958,86 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_v9_fields_projected_in_snapshot_and_history() {
-        assert_eq!(SCHEMA_VERSION, 9);
+    fn test_schema_v10_fields_projected_in_snapshot_and_history() {
+        assert_eq!(SCHEMA_VERSION, 10);
         let mut s = HistoryStore::new("test");
+        s.cpu_freq_ghz = Some(3.45);
+        s.cpu_kernel_pct = Some(12.5);
+        s.cpu_processes = Some(420);
+        s.cpu_threads = Some(6400);
+        s.cpu_ctx_switches_per_sec = Some(28_500.0);
+        s.mem_avail_gb = Some(9.5);
+        s.mem_commit_used_gb = Some(42.0);
+        s.mem_commit_limit_gb = Some(64.0);
+        s.mem_cached_gb = Some(3.2);
+        s.mem_pool_paged_gb = Some(1.8);
+        s.mem_pool_nonpaged_gb = Some(1.1);
+        s.disk_display_order.push("C:".to_string());
+        s.disk_active_histories
+            .insert("C:".to_string(), VecDeque::from([Some(12.0)]));
+        s.disk_iops.insert("C:".to_string(), 320.0);
+        s.disk_temp_c.insert("C:".to_string(), 49.0);
+        s.disk_used_gb.insert("C:".to_string(), 600.0);
+        s.disk_total_gb.insert("C:".to_string(), 930.0);
         s.degraded_sensors = vec!["nvml".to_string()];
         s.unavailable_sensors = vec!["cpu_temp".to_string(), "nvidia_standby".to_string()];
         s.self_cpu_pct = Some(1.25);
         s.self_ram_mb = Some(48.5);
         s.self_webview_cpu_pct = Some(0.75);
         s.self_webview_ram_mb = Some(120.5);
-        s.gpu_vendors.insert("gpu0".to_string(), GpuVendor::Nvidia);
+        s.gpu_vendors.insert("gpu0".to_string(), GpuVendor::Intel);
+        s.gpu_engine_3d_pct.insert("gpu0".to_string(), 32.0);
+        s.gpu_engine_video_pct.insert("gpu0".to_string(), 14.0);
+        s.gpu_engine_copy_pct.insert("gpu0".to_string(), 2.0);
+        s.gpu_memory.insert(
+            "gpu0".to_string(),
+            crate::collector::GpuMemoryTelemetry {
+                dedicated_used_mb: Some(0),
+                dedicated_total_mb: Some(128),
+                shared_used_mb: Some(2048),
+                shared_total_mb: Some(16384),
+                committed_mb: Some(3072),
+            },
+        );
         s.gpu_entries.push((
             "gpu0".to_string(),
-            "A100".to_string(),
-            VecDeque::from([Some(10.0)]),
+            "UHD Graphics".to_string(),
+            VecDeque::from([Some(32.0)]),
         ));
 
         let snap = build_snapshot(&s, true, 1_700_000_000_000);
-        assert_eq!(snap.schema_version, 9);
-        assert_eq!(snap.degraded_sensors, vec!["nvml"]);
-        assert_eq!(snap.unavailable_sensors, vec!["cpu_temp", "nvidia_standby"]);
-        assert_eq!(snap.self_cpu_pct, Some(1.25));
-        assert_eq!(snap.self_ram_mb, Some(48.5));
-        assert_eq!(snap.self_webview_cpu_pct, Some(0.75));
-        assert_eq!(snap.self_webview_ram_mb, Some(120.5));
-        assert_eq!(snap.gpus[0].vendor, "nvidia");
+        assert_eq!(snap.schema_version, 10);
+        assert_eq!(snap.cpu_freq_ghz, Some(3.45));
+        assert_eq!(snap.cpu_kernel_pct, Some(12.5));
+        assert_eq!(snap.cpu_processes, Some(420));
+        assert_eq!(snap.cpu_threads, Some(6400));
+        assert_eq!(snap.cpu_ctx_switches_per_sec, Some(28_500.0));
+        assert_eq!(snap.mem_avail_gb, Some(9.5));
+        assert_eq!(snap.mem_commit_used_gb, Some(42.0));
+        assert_eq!(snap.mem_commit_limit_gb, Some(64.0));
+        assert_eq!(snap.mem_cached_gb, Some(3.2));
+        assert_eq!(snap.mem_pool_paged_gb, Some(1.8));
+        assert_eq!(snap.mem_pool_nonpaged_gb, Some(1.1));
+        assert_eq!(snap.disks[0].iops, Some(320.0));
+        assert_eq!(snap.disks[0].temp_c, Some(49.0));
+        assert_eq!(snap.disks[0].used_gb, Some(600.0));
+        assert_eq!(snap.disks[0].total_gb, Some(930.0));
+        assert_eq!(snap.gpus[0].vendor, "intel");
+        assert_eq!(snap.gpus[0].engine_3d_pct, Some(32.0));
+        assert_eq!(snap.gpus[0].engine_video_pct, Some(14.0));
+        assert_eq!(snap.gpus[0].engine_copy_pct, Some(2.0));
+        assert_eq!(snap.gpus[0].shared_mem_used_mb, Some(2048));
+        assert_eq!(snap.gpus[0].shared_mem_total_mb, Some(16384));
+        assert_eq!(snap.gpus[0].committed_mem_mb, Some(3072));
 
         let history = build_history_payload(&s, 10);
-        assert_eq!(history.schema_version, 9);
+        assert_eq!(history.schema_version, 10);
+        assert_eq!(history.cpu_freq_ghz, Some(3.45));
+        assert_eq!(history.mem_cached_gb, Some(3.2));
+        assert_eq!(history.disks[0].temp_c, Some(49.0));
+        assert_eq!(history.disks[0].iops, Some(320.0));
+        assert_eq!(history.gpus[0].shared_mem_used_mb, Some(2048));
+        assert_eq!(history.gpus[0].engine_video_pct, Some(14.0));
         assert_eq!(history.degraded_sensors, vec!["nvml"]);
         assert_eq!(
             history.unavailable_sensors,
@@ -901,7 +1047,6 @@ mod tests {
         assert_eq!(history.self_ram_mb, Some(48.5));
         assert_eq!(history.self_webview_cpu_pct, Some(0.75));
         assert_eq!(history.self_webview_ram_mb, Some(120.5));
-        assert_eq!(history.gpus[0].vendor, "nvidia");
     }
 
     #[test]

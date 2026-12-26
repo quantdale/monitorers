@@ -1016,7 +1016,7 @@ export default function App() {
         // product's 400px minimum window). Below the track minimum the grid
         // collapses to a single column instead of overflowing.
         { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', gap: 14 } as React.CSSProperties
-      : { display: 'flex', flexDirection: 'column' as const, gap: 14 };
+      : { display: 'flex', flexDirection: 'column' as const, gap: viewMode === 'list' ? 8 : 10 };
 
   const strategy = viewMode === 'tile' ? rectSortingStrategy : verticalListSortingStrategy;
 

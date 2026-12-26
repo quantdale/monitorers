@@ -44,6 +44,10 @@ export interface DiskSnapshot {
   read_mb_s: MetricValue;
   write_mb_s: MetricValue;
   avg_response_ms: MetricValue;
+  iops?: MetricValue;
+  temp_c?: MetricValue;
+  used_gb?: MetricValue;
+  total_gb?: MetricValue;
 }
 
 export interface GpuSnapshot {
@@ -53,6 +57,14 @@ export interface GpuSnapshot {
   vendor: string;   // "nvidia" | "intel" | "amd" | "unknown"
   util: MetricValue;
   temp_c?: number | null;
+  engine_3d_pct?: MetricValue;
+  engine_video_pct?: MetricValue;
+  engine_copy_pct?: MetricValue;
+  dedicated_mem_used_mb?: number | null;
+  dedicated_mem_total_mb?: number | null;
+  shared_mem_used_mb?: number | null;
+  shared_mem_total_mb?: number | null;
+  committed_mem_mb?: number | null;
   nvidia?: NvidiaTelemetry | null;
 }
 
@@ -74,9 +86,20 @@ export interface MetricsSnapshot {
   cpu: number;
   cpu_name: string;
   cpu_temp_c?: number | null;
+  cpu_freq_ghz?: number | null;
+  cpu_kernel_pct?: number | null;
+  cpu_processes?: number | null;
+  cpu_threads?: number | null;
+  cpu_ctx_switches_per_sec?: number | null;
   mem: number;
   mem_used_gb: number;
   mem_total_gb: number;
+  mem_avail_gb?: number | null;
+  mem_commit_used_gb?: number | null;
+  mem_commit_limit_gb?: number | null;
+  mem_cached_gb?: number | null;
+  mem_pool_paged_gb?: number | null;
+  mem_pool_nonpaged_gb?: number | null;
   disks: DiskSnapshot[];
   net_recv_kib_s: number;
   net_sent_kib_s: number;
@@ -95,6 +118,10 @@ export interface DiskHistory {
   read_mb_s: MetricValue;
   write_mb_s: MetricValue;
   avg_response_ms: MetricValue;
+  iops?: MetricValue;
+  temp_c?: MetricValue;
+  used_gb?: MetricValue;
+  total_gb?: MetricValue;
   /**
    * Frontend-only ghost-pruning bookkeeping: monotonic timestamp (ms) when
    * this disk was last seen in a live snapshot. Not part of the Rust IPC
@@ -110,6 +137,14 @@ export interface GpuHistory {
   vendor: string;
   values: MetricValue[];
   temp_c?: number | null;
+  engine_3d_pct?: MetricValue;
+  engine_video_pct?: MetricValue;
+  engine_copy_pct?: MetricValue;
+  dedicated_mem_used_mb?: number | null;
+  dedicated_mem_total_mb?: number | null;
+  shared_mem_used_mb?: number | null;
+  shared_mem_total_mb?: number | null;
+  committed_mem_mb?: number | null;
   nvidia?: NvidiaTelemetry | null;
   /**
    * Frontend-only ghost-pruning bookkeeping: monotonic timestamp (ms) when
@@ -126,7 +161,18 @@ export interface HistoryPayload {
   cpu: number[];
   cpu_name: string;
   cpu_temp_c?: number | null;
+  cpu_freq_ghz?: number | null;
+  cpu_kernel_pct?: number | null;
+  cpu_processes?: number | null;
+  cpu_threads?: number | null;
+  cpu_ctx_switches_per_sec?: number | null;
   mem: number[];
+  mem_avail_gb?: number | null;
+  mem_commit_used_gb?: number | null;
+  mem_commit_limit_gb?: number | null;
+  mem_cached_gb?: number | null;
+  mem_pool_paged_gb?: number | null;
+  mem_pool_nonpaged_gb?: number | null;
   disks: DiskHistory[];
   net_recv: number[];
   net_sent: number[];

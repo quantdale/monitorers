@@ -24,7 +24,7 @@ export const MAX_HISTORY = 3600;
 const PRUNE_GRACE_MS = 5000;
 const EMPTY_STRING_ARRAY: string[] = [];
 
-export const EXPECTED_SCHEMA_VERSION = 9;
+export const EXPECTED_SCHEMA_VERSION = 10;
 
 export const SCHEMA_MISMATCH_MESSAGE =
   'Frontend/backend metrics schema mismatch. Rebuild the application so both sides use the same version.';
@@ -130,6 +130,10 @@ export function mergeDiskHistory(
         read_mb_s: update.read_mb_s,
         write_mb_s: update.write_mb_s,
         avg_response_ms: update.avg_response_ms,
+        iops: update.iops ?? null,
+        temp_c: update.temp_c ?? null,
+        used_gb: update.used_gb ?? null,
+        total_gb: update.total_gb ?? null,
         last_seen_ts: now,
       });
     } else if (now - (disk.last_seen_ts ?? now) <= pruneGraceMs) {
@@ -154,6 +158,10 @@ export function mergeDiskHistory(
       read_mb_s: snapshot.read_mb_s,
       write_mb_s: snapshot.write_mb_s,
       avg_response_ms: snapshot.avg_response_ms,
+      iops: snapshot.iops ?? null,
+      temp_c: snapshot.temp_c ?? null,
+      used_gb: snapshot.used_gb ?? null,
+      total_gb: snapshot.total_gb ?? null,
       last_seen_ts: now,
     });
   }
@@ -207,6 +215,14 @@ export function mergeGpuHistory(
         vendor: update.vendor ?? gpu.vendor ?? 'unknown',
         values: appendToHistory(aligned, normalizeMetricValue(update.util), MAX_HISTORY),
         temp_c: update.temp_c === undefined ? gpu.temp_c ?? null : update.temp_c,
+        engine_3d_pct: update.engine_3d_pct === undefined ? gpu.engine_3d_pct ?? null : update.engine_3d_pct,
+        engine_video_pct: update.engine_video_pct === undefined ? gpu.engine_video_pct ?? null : update.engine_video_pct,
+        engine_copy_pct: update.engine_copy_pct === undefined ? gpu.engine_copy_pct ?? null : update.engine_copy_pct,
+        dedicated_mem_used_mb: update.dedicated_mem_used_mb === undefined ? gpu.dedicated_mem_used_mb ?? null : update.dedicated_mem_used_mb,
+        dedicated_mem_total_mb: update.dedicated_mem_total_mb === undefined ? gpu.dedicated_mem_total_mb ?? null : update.dedicated_mem_total_mb,
+        shared_mem_used_mb: update.shared_mem_used_mb === undefined ? gpu.shared_mem_used_mb ?? null : update.shared_mem_used_mb,
+        shared_mem_total_mb: update.shared_mem_total_mb === undefined ? gpu.shared_mem_total_mb ?? null : update.shared_mem_total_mb,
+        committed_mem_mb: update.committed_mem_mb === undefined ? gpu.committed_mem_mb ?? null : update.committed_mem_mb,
         nvidia: update.nvidia ?? null,
         last_seen_ts: now,
       });
@@ -230,6 +246,14 @@ export function mergeGpuHistory(
         MAX_HISTORY
       ),
       temp_c: snapshot.temp_c ?? null,
+      engine_3d_pct: snapshot.engine_3d_pct ?? null,
+      engine_video_pct: snapshot.engine_video_pct ?? null,
+      engine_copy_pct: snapshot.engine_copy_pct ?? null,
+      dedicated_mem_used_mb: snapshot.dedicated_mem_used_mb ?? null,
+      dedicated_mem_total_mb: snapshot.dedicated_mem_total_mb ?? null,
+      shared_mem_used_mb: snapshot.shared_mem_used_mb ?? null,
+      shared_mem_total_mb: snapshot.shared_mem_total_mb ?? null,
+      committed_mem_mb: snapshot.committed_mem_mb ?? null,
       nvidia: snapshot.nvidia ?? null,
       last_seen_ts: now,
     });
@@ -281,9 +305,20 @@ export interface SlicedHistory {
   latestCpu: number;
   cpu_name: string;
   cpu_temp_c: number | null;
+  cpu_freq_ghz?: number | null;
+  cpu_kernel_pct?: number | null;
+  cpu_processes?: number | null;
+  cpu_threads?: number | null;
+  cpu_ctx_switches_per_sec?: number | null;
   mem: number[];
   mem_used_gb: number;
   mem_total_gb: number;
+  mem_avail_gb?: number | null;
+  mem_commit_used_gb?: number | null;
+  mem_commit_limit_gb?: number | null;
+  mem_cached_gb?: number | null;
+  mem_pool_paged_gb?: number | null;
+  mem_pool_nonpaged_gb?: number | null;
   disks: DiskHistory[];
   net_recv: number[];
   net_sent: number[];
@@ -368,7 +403,27 @@ export function appendSnapshotToHistory(
     cpu: appendToHistory(previous.cpu, snapshot.cpu, MAX_HISTORY),
     cpu_name: snapshot.cpu_name ?? previous.cpu_name,
     cpu_temp_c: snapshot.cpu_temp_c === undefined ? previous.cpu_temp_c ?? null : snapshot.cpu_temp_c,
+    cpu_freq_ghz: snapshot.cpu_freq_ghz === undefined ? previous.cpu_freq_ghz ?? null : snapshot.cpu_freq_ghz,
+    cpu_kernel_pct: snapshot.cpu_kernel_pct === undefined ? previous.cpu_kernel_pct ?? null : snapshot.cpu_kernel_pct,
+    cpu_processes: snapshot.cpu_processes === undefined ? previous.cpu_processes ?? null : snapshot.cpu_processes,
+    cpu_threads: snapshot.cpu_threads === undefined ? previous.cpu_threads ?? null : snapshot.cpu_threads,
+    cpu_ctx_switches_per_sec:
+      snapshot.cpu_ctx_switches_per_sec === undefined
+        ? previous.cpu_ctx_switches_per_sec ?? null
+        : snapshot.cpu_ctx_switches_per_sec,
     mem: appendToHistory(previous.mem, snapshot.mem, MAX_HISTORY),
+    mem_avail_gb: snapshot.mem_avail_gb === undefined ? previous.mem_avail_gb ?? null : snapshot.mem_avail_gb,
+    mem_commit_used_gb:
+      snapshot.mem_commit_used_gb === undefined ? previous.mem_commit_used_gb ?? null : snapshot.mem_commit_used_gb,
+    mem_commit_limit_gb:
+      snapshot.mem_commit_limit_gb === undefined ? previous.mem_commit_limit_gb ?? null : snapshot.mem_commit_limit_gb,
+    mem_cached_gb: snapshot.mem_cached_gb === undefined ? previous.mem_cached_gb ?? null : snapshot.mem_cached_gb,
+    mem_pool_paged_gb:
+      snapshot.mem_pool_paged_gb === undefined ? previous.mem_pool_paged_gb ?? null : snapshot.mem_pool_paged_gb,
+    mem_pool_nonpaged_gb:
+      snapshot.mem_pool_nonpaged_gb === undefined
+        ? previous.mem_pool_nonpaged_gb ?? null
+        : snapshot.mem_pool_nonpaged_gb,
     disks: mergeDiskHistory(previous.disks, snapshot.disks, timestampLength, pruneGraceMs),
     net_recv: appendToHistory(previous.net_recv, snapshot.net_recv_kib_s, MAX_HISTORY),
     net_sent: appendToHistory(previous.net_sent, snapshot.net_sent_kib_s, MAX_HISTORY),
@@ -415,7 +470,18 @@ export function seedHistoryFromSnapshot(snapshot: MetricsSnapshot, timestamp = r
     cpu: [snapshot.cpu],
     cpu_name: snapshot.cpu_name ?? 'CPU',
     cpu_temp_c: snapshot.cpu_temp_c ?? null,
+    cpu_freq_ghz: snapshot.cpu_freq_ghz ?? null,
+    cpu_kernel_pct: snapshot.cpu_kernel_pct ?? null,
+    cpu_processes: snapshot.cpu_processes ?? null,
+    cpu_threads: snapshot.cpu_threads ?? null,
+    cpu_ctx_switches_per_sec: snapshot.cpu_ctx_switches_per_sec ?? null,
     mem: [snapshot.mem],
+    mem_avail_gb: snapshot.mem_avail_gb ?? null,
+    mem_commit_used_gb: snapshot.mem_commit_used_gb ?? null,
+    mem_commit_limit_gb: snapshot.mem_commit_limit_gb ?? null,
+    mem_cached_gb: snapshot.mem_cached_gb ?? null,
+    mem_pool_paged_gb: snapshot.mem_pool_paged_gb ?? null,
+    mem_pool_nonpaged_gb: snapshot.mem_pool_nonpaged_gb ?? null,
     disks: mergeDiskHistory([], snapshot.disks, 1),
     net_recv: [snapshot.net_recv_kib_s],
     net_sent: [snapshot.net_sent_kib_s],
@@ -1003,7 +1069,18 @@ export function useMetrics(
       cpu: slice(history.cpu),
       cpu_name: history.cpu_name,
       cpu_temp_c: history.cpu_temp_c ?? null,
+      cpu_freq_ghz: history.cpu_freq_ghz ?? null,
+      cpu_kernel_pct: history.cpu_kernel_pct ?? null,
+      cpu_processes: history.cpu_processes ?? null,
+      cpu_threads: history.cpu_threads ?? null,
+      cpu_ctx_switches_per_sec: history.cpu_ctx_switches_per_sec ?? null,
       mem: slice(history.mem),
+      mem_avail_gb: history.mem_avail_gb ?? null,
+      mem_commit_used_gb: history.mem_commit_used_gb ?? null,
+      mem_commit_limit_gb: history.mem_commit_limit_gb ?? null,
+      mem_cached_gb: history.mem_cached_gb ?? null,
+      mem_pool_paged_gb: history.mem_pool_paged_gb ?? null,
+      mem_pool_nonpaged_gb: history.mem_pool_nonpaged_gb ?? null,
       disks: history.disks.map((disk) => ({ ...disk, values: slice(disk.values) })),
       net_recv: slice(history.net_recv),
       net_sent: slice(history.net_sent),
@@ -1022,6 +1099,14 @@ export function useMetrics(
           vendor: gpu.vendor,
           values: slice(gpu.values),
           temp_c: gpu.temp_c ?? null,
+          engine_3d_pct: gpu.engine_3d_pct ?? null,
+          engine_video_pct: gpu.engine_video_pct ?? null,
+          engine_copy_pct: gpu.engine_copy_pct ?? null,
+          dedicated_mem_used_mb: gpu.dedicated_mem_used_mb ?? null,
+          dedicated_mem_total_mb: gpu.dedicated_mem_total_mb ?? null,
+          shared_mem_used_mb: gpu.shared_mem_used_mb ?? null,
+          shared_mem_total_mb: gpu.shared_mem_total_mb ?? null,
+          committed_mem_mb: gpu.committed_mem_mb ?? null,
           nvidia: gpu.nvidia ?? null,
           newestRecorded: newest,
         };
@@ -1047,9 +1132,20 @@ export function useMetrics(
       latestCpu: latestCpu ?? windowed.cpu.at(-1) ?? Number.NaN,
       cpu_name: windowed.cpu_name,
       cpu_temp_c: windowed.cpu_temp_c,
+      cpu_freq_ghz: windowed.cpu_freq_ghz,
+      cpu_kernel_pct: windowed.cpu_kernel_pct,
+      cpu_processes: windowed.cpu_processes,
+      cpu_threads: windowed.cpu_threads,
+      cpu_ctx_switches_per_sec: windowed.cpu_ctx_switches_per_sec,
       mem: windowed.mem,
       mem_used_gb: memGb.used,
       mem_total_gb: memGb.total,
+      mem_avail_gb: windowed.mem_avail_gb,
+      mem_commit_used_gb: windowed.mem_commit_used_gb,
+      mem_commit_limit_gb: windowed.mem_commit_limit_gb,
+      mem_cached_gb: windowed.mem_cached_gb,
+      mem_pool_paged_gb: windowed.mem_pool_paged_gb,
+      mem_pool_nonpaged_gb: windowed.mem_pool_nonpaged_gb,
       disks: windowed.disks,
       net_recv: windowed.net_recv,
       net_sent: windowed.net_sent,

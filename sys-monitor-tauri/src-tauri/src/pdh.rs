@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use windows::Win32::System::Performance::{
-    PdhCloseQuery, PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
-    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhCloseQuery, PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PDH_FMT_COUNTERVALUE,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
 
 const MAX_PDH_RETRIES: usize = 4;
@@ -42,13 +42,47 @@ thread_local! {
     static PDH_SCRATCH: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Default)]
 pub struct PdhHandles {
     pub query: Option<PDH_HQUERY>,
+    /// Separate PDH query for `\GPU Adapter Memory(*)` counters so 250 ms
+    /// scalar ticks never pay WDDM memory-accounting overhead inside
+    /// `PdhCollectQueryData`. Collected only on 1 Hz full ticks.
+    pub gpu_mem_query: Option<PDH_HQUERY>,
     pub gpu_3d_counter: Option<PDH_HCOUNTER>,
+    pub gpu_dedicated_mem_counter: Option<PDH_HCOUNTER>,
+    pub gpu_shared_mem_counter: Option<PDH_HCOUNTER>,
+    pub gpu_committed_mem_counter: Option<PDH_HCOUNTER>,
     pub disk_active_counter: Option<PDH_HCOUNTER>,
     pub disk_read_counter: Option<PDH_HCOUNTER>,
     pub disk_write_counter: Option<PDH_HCOUNTER>,
     pub disk_response_counter: Option<PDH_HCOUNTER>,
+    pub disk_iops_counter: Option<PDH_HCOUNTER>,
+    pub cpu_freq_counter: Option<PDH_HCOUNTER>,
+    pub cpu_perf_pct_counter: Option<PDH_HCOUNTER>,
+    pub cpu_kernel_pct_counter: Option<PDH_HCOUNTER>,
+    pub cpu_ctx_switches_counter: Option<PDH_HCOUNTER>,
+    pub mem_standby_core_counter: Option<PDH_HCOUNTER>,
+    pub mem_standby_normal_counter: Option<PDH_HCOUNTER>,
+    pub mem_standby_reserve_counter: Option<PDH_HCOUNTER>,
+    pub mem_modified_counter: Option<PDH_HCOUNTER>,
+}
+
+/// Read a single scalar PDH counter formatted as `f64`.
+/// Returns `None` if the counter status is invalid or the value is non-finite.
+pub fn read_pdh_counter_value(counter: PDH_HCOUNTER) -> Option<f64> {
+    let mut value = PDH_FMT_COUNTERVALUE::default();
+    // SAFETY: `counter` is a valid PDH counter handle owned by `PdhHandles` on
+    // the collector thread; `value` is stack-allocated and its union field is
+    // read only when both the call status and `CStatus` indicate valid data.
+    let status = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
+    if status == 0 && value.CStatus <= 1 {
+        // SAFETY: `PDH_FMT_DOUBLE` selects `Anonymous.doubleValue` on success.
+        let v = unsafe { value.Anonymous.doubleValue };
+        v.is_finite().then_some(v)
+    } else {
+        None
+    }
 }
 
 impl Drop for PdhHandles {
@@ -58,6 +92,13 @@ impl Drop for PdhHandles {
             // so it is closed exactly once, at end of life, and never used afterward.
             unsafe {
                 PdhCloseQuery(query);
+            }
+        }
+        if let Some(mem_query) = self.gpu_mem_query.take() {
+            // SAFETY: `mem_query` is an owned PDH_HQUERY handle taken from
+            // `self.gpu_mem_query`, closed exactly once on Drop.
+            unsafe {
+                PdhCloseQuery(mem_query);
             }
         }
     }

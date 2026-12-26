@@ -7,17 +7,24 @@ import type { MetricValue, NvidiaTelemetry } from '../types/metrics';
 import { SortableCard } from '../components/SortableCard';
 import {
   badgeStyle,
+  formatCompactCount,
   formatPercent,
   formatGigabytes,
+  formatGigahertz,
+  formatGpuMemRatioGb,
   formatCompactTempC,
   formatFanPercent,
+  formatIops,
   formatMegabytes,
   formatMegabytesPerSecond,
   formatMegahertz,
+  formatMemMbAsGb,
   formatResponseMs,
+  formatStorageCapacity,
   formatTempC,
   formatThroughput,
   formatWatts,
+  formatWholePercent,
   gpuVendorBadgeStyle,
   gpuVendorLabel,
 } from './formatters';
@@ -29,7 +36,6 @@ import {
   memorySeries,
   netDownSeries,
   netUpSeries,
-  textMuted,
 } from '../design/tokens';
 
 /** Hoisted so the network card passes an identity-stable yDomain to the
@@ -43,6 +49,11 @@ interface CpuCardProps {
   cpuName: string;
   latestCpu: number;
   cpuTempC: number | null;
+  cpuFreqGhz: number | null;
+  cpuKernelPct: number | null;
+  cpuProcesses: number | null;
+  cpuThreads: number | null;
+  cpuCtxSwitchesPerSec: number | null;
   history: number[];
   timestamps: number[];
 }
@@ -54,13 +65,49 @@ const CpuCard = memo(function CpuCard({
   cpuName,
   latestCpu,
   cpuTempC,
+  cpuFreqGhz,
+  cpuKernelPct,
+  cpuProcesses,
+  cpuThreads,
+  cpuCtxSwitchesPerSec,
   history,
   timestamps,
 }: CpuCardProps) {
   const liveCpu = useLiveCpu(latestCpu);
   const badge = useMemo(
-    () => <span style={badgeStyle}>{formatTempC(cpuTempC)}</span>,
-    [cpuTempC],
+    () => (
+      <>
+        <span title="CPU temperature" style={{ ...badgeStyle, minWidth: 'calc(6ch + 16px)', textAlign: 'center' }}>
+          {formatTempC(cpuTempC)}
+        </span>
+        {cpuFreqGhz != null && Number.isFinite(cpuFreqGhz) && cpuFreqGhz > 0 && (
+          <span title="Effective CPU clock speed" style={{ ...badgeStyle, minWidth: 'calc(8ch + 16px)', textAlign: 'center' }}>
+            {formatGigahertz(cpuFreqGhz)}
+          </span>
+        )}
+        {cpuKernelPct != null && Number.isFinite(cpuKernelPct) && (
+          <span title="Kernel (privileged) CPU time" style={{ ...badgeStyle, minWidth: 'calc(12ch + 16px)', textAlign: 'center' }}>
+            {`Kernel ${formatPercent(cpuKernelPct)}`}
+          </span>
+        )}
+        {cpuProcesses != null && Number.isFinite(cpuProcesses) && (
+          <span title="Active OS processes" style={badgeStyle}>
+            {`${formatCompactCount(cpuProcesses)} procs`}
+          </span>
+        )}
+        {cpuThreads != null && Number.isFinite(cpuThreads) && (
+          <span title="Active OS threads" style={badgeStyle}>
+            {`${formatCompactCount(cpuThreads)} thr`}
+          </span>
+        )}
+        {cpuCtxSwitchesPerSec != null && Number.isFinite(cpuCtxSwitchesPerSec) && (
+          <span title="Context switches per second" style={badgeStyle}>
+            {`${formatCompactCount(cpuCtxSwitchesPerSec)} ctx/s`}
+          </span>
+        )}
+      </>
+    ),
+    [cpuTempC, cpuFreqGhz, cpuKernelPct, cpuProcesses, cpuThreads, cpuCtxSwitchesPerSec],
   );
   return (
     <SortableCard
@@ -85,6 +132,12 @@ interface MemoryCardProps {
   history: number[];
   memUsedGb: number;
   memTotalGb: number;
+  memAvailGb: number | null;
+  memCommitUsedGb: number | null;
+  memCommitLimitGb: number | null;
+  memCachedGb: number | null;
+  memPoolPagedGb: number | null;
+  memPoolNonpagedGb: number | null;
   timestamps: number[];
 }
 
@@ -95,17 +148,55 @@ const MemoryCard = memo(function MemoryCard({
   history,
   memUsedGb,
   memTotalGb,
+  memAvailGb,
+  memCommitUsedGb,
+  memCommitLimitGb,
+  memCachedGb,
+  memPoolPagedGb,
+  memPoolNonpagedGb,
   timestamps,
 }: MemoryCardProps) {
   const { used, total } = useLiveMemory(memUsedGb, memTotalGb);
-  const badge = useMemo(
-    () => (
-      <span style={badgeStyle}>
-        {`${formatGigabytes(used)} / ${formatGigabytes(total)} GB`}
-      </span>
-    ),
-    [used, total],
-  );
+  const badge = useMemo(() => {
+    const hasCommit =
+      memCommitUsedGb != null && memCommitLimitGb != null &&
+      Number.isFinite(memCommitUsedGb) && Number.isFinite(memCommitLimitGb) &&
+      memCommitLimitGb > 0;
+    const hasPool =
+      memPoolPagedGb != null && memPoolNonpagedGb != null &&
+      Number.isFinite(memPoolPagedGb) && Number.isFinite(memPoolNonpagedGb);
+    const poolTotalGb = hasPool ? memPoolPagedGb + memPoolNonpagedGb : null;
+    return (
+      <>
+        <span title="Physical RAM used / total" style={badgeStyle}>
+          {`${formatGigabytes(used)} / ${formatGigabytes(total)} GB`}
+        </span>
+        {hasCommit && (
+          <span title="Committed memory / commit limit" style={badgeStyle}>
+            {`Commit ${formatGigabytes(memCommitUsedGb)}/${formatGigabytes(memCommitLimitGb)}G`}
+          </span>
+        )}
+        {memAvailGb != null && Number.isFinite(memAvailGb) && memAvailGb >= 0 && (
+          <span title="Available physical RAM (including standby)" style={badgeStyle}>
+            {`Avail ${formatGigabytes(memAvailGb)}G`}
+          </span>
+        )}
+        {memCachedGb != null && Number.isFinite(memCachedGb) && memCachedGb >= 0 && (
+          <span title="Standby & modified memory cache" style={badgeStyle}>
+            {`Cache ${formatGigabytes(memCachedGb)}G`}
+          </span>
+        )}
+        {poolTotalGb != null && (
+          <span
+            title={`Kernel pool: ${formatGigabytes(memPoolPagedGb)} GB paged · ${formatGigabytes(memPoolNonpagedGb)} GB non-paged`}
+            style={badgeStyle}
+          >
+            {`Pool ${formatGigabytes(poolTotalGb)}G`}
+          </span>
+        )}
+      </>
+    );
+  }, [used, total, memAvailGb, memCommitUsedGb, memCommitLimitGb, memCachedGb, memPoolPagedGb, memPoolNonpagedGb]);
   return (
     <SortableCard
       id={id}
@@ -131,6 +222,10 @@ interface DiskCardProps {
   readMbS: MetricValue;
   writeMbS: MetricValue;
   avgResponseMs: MetricValue;
+  iops: MetricValue;
+  tempC: MetricValue;
+  usedGb: MetricValue;
+  totalGb: MetricValue;
   color: string;
   timestamps: number[];
 }
@@ -145,29 +240,43 @@ const DiskCard = memo(function DiskCard({
   readMbS,
   writeMbS,
   avgResponseMs,
+  iops,
+  tempC,
+  usedGb,
+  totalGb,
   color,
   timestamps,
 }: DiskCardProps) {
   const latestActive = values.at(-1);
-  const { badge, listViewValue } = useMemo(() => {
+  const badge = useMemo(() => {
     const avgStr = formatResponseMs(avgResponseMs);
-    return {
-      listViewValue: (
-        <>
-          <span>Active Time {formatPercent(latestActive)}</span>
-          <span style={{ color: textMuted, marginLeft: 4 }}>{avgStr}</span>
-        </>
-      ),
-      badge: (
-        <>
-          <span style={badgeStyle}>
-            R: {formatMegabytesPerSecond(readMbS)} MB/s · W: {formatMegabytesPerSecond(writeMbS)} MB/s
+    const capStr = formatStorageCapacity(usedGb, totalGb);
+    return (
+      <>
+        <span title="Read / Write throughput" style={badgeStyle}>
+          R: {formatMegabytesPerSecond(readMbS)} MB/s · W: {formatMegabytesPerSecond(writeMbS)} MB/s
+        </span>
+        {tempC != null && Number.isFinite(tempC) && (
+          <span title="Drive temperature" style={{ ...badgeStyle, minWidth: 'calc(5ch + 16px)', textAlign: 'center' }}>
+            {formatTempC(tempC)}
           </span>
-          <span style={badgeStyle}>{avgStr}</span>
-        </>
-      ),
-    };
-  }, [latestActive, readMbS, writeMbS, avgResponseMs]);
+        )}
+        <span title="Average disk response latency" style={{ ...badgeStyle, minWidth: 'calc(11ch + 16px)', textAlign: 'center' }}>
+          {avgStr}
+        </span>
+        {iops != null && Number.isFinite(iops) && iops >= 0 && (
+          <span title="Disk transfers per second (IOPS)" style={badgeStyle}>
+            {formatIops(iops)}
+          </span>
+        )}
+        {capStr !== null && (
+          <span title="Used / total volume capacity" style={badgeStyle}>
+            {capStr}
+          </span>
+        )}
+      </>
+    );
+  }, [readMbS, writeMbS, avgResponseMs, iops, tempC, usedGb, totalGb]);
 
   return (
     <SortableCard
@@ -180,7 +289,6 @@ const DiskCard = memo(function DiskCard({
       history={values}
       timestamps={timestamps}
       color={color}
-      listViewValue={listViewValue}
       badge={badge}
       viewMode={viewMode}
     />
@@ -204,38 +312,25 @@ const NetworkCard = memo(function NetworkCard({
   netSent,
   timestamps,
 }: NetworkCardProps) {
-  const { value, rangeCaption, badge, listViewValue, listViewMinMax } = useMemo(() => {
+  const { value, rangeCaption, badge } = useMemo(() => {
     const recv = netRecv.at(-1);
     const sent = netSent.at(-1);
-    const { min: rawMinR, max: rawMaxR } = historyMinMax(netRecv);
+    const { max: rawMaxR } = historyMinMax(netRecv);
     const hasDown = netRecv.some(Number.isFinite);
-    const minR = hasDown ? Math.max(0, rawMinR) : Number.NaN;
     const maxR = hasDown ? Math.max(0, rawMaxR) : Number.NaN;
-    const { min: rawMinS, max: rawMaxS } = historyMinMax(netSent);
+    const { max: rawMaxS } = historyMinMax(netSent);
     const hasUp = netSent.some(Number.isFinite);
-    const minS = hasUp ? Math.max(0, rawMinS) : Number.NaN;
     const maxS = hasUp ? Math.max(0, rawMaxS) : Number.NaN;
     const rates = (
       <>
-        <span style={{ ...badgeStyle, border: `1px solid ${netDownSeries}66` }}>↓ {formatThroughput(recv)}</span>
-        <span style={{ ...badgeStyle, border: `1px solid ${netUpSeries}66` }}>↑ {formatThroughput(sent)}</span>
+        <span style={{ ...badgeStyle, border: `1px solid ${netDownSeries}66`, minWidth: 'calc(13ch + 18px)' }}>↓ {formatThroughput(recv)}</span>
+        <span style={{ ...badgeStyle, border: `1px solid ${netUpSeries}66`, minWidth: 'calc(13ch + 18px)' }}>↑ {formatThroughput(sent)}</span>
       </>
     );
     return {
       value: formatThroughput(recv),
       rangeCaption: buildNetworkScaleCaption(maxR, maxS),
       badge: rates,
-      listViewValue: rates,
-      listViewMinMax: (
-        <>
-          <span style={{ ...badgeStyle, border: `1px solid ${netDownSeries}66` }}>
-            ↓ {formatThroughput(minR)} – {formatThroughput(maxR)}
-          </span>
-          <span style={{ ...badgeStyle, border: `1px solid ${netUpSeries}66` }}>
-            ↑ {formatThroughput(minS)} – {formatThroughput(maxS)}
-          </span>
-        </>
-      ),
     };
   }, [netRecv, netSent]);
 
@@ -259,8 +354,6 @@ const NetworkCard = memo(function NetworkCard({
       yDomain={Y_DOMAIN_AUTO}
       rangeCaption={rangeCaption}
       badge={badge}
-      listViewValue={listViewValue}
-      listViewMinMax={listViewMinMax}
       viewMode={viewMode}
     />
   );
@@ -276,6 +369,14 @@ interface GpuCardProps {
   latest: number;
   values: MetricValue[];
   tempC: number | null;
+  engine3dPct: MetricValue;
+  engineVideoPct: MetricValue;
+  engineCopyPct: MetricValue;
+  dedicatedMemUsedMb: number | null;
+  dedicatedMemTotalMb: number | null;
+  sharedMemUsedMb: number | null;
+  sharedMemTotalMb: number | null;
+  committedMemMb: number | null;
   nvidia: NvidiaTelemetry | null;
   hasNvidiaData: boolean;
   color: string;
@@ -292,6 +393,14 @@ const GpuCard = memo(function GpuCard({
   latest,
   values,
   tempC,
+  engine3dPct,
+  engineVideoPct,
+  engineCopyPct,
+  dedicatedMemUsedMb,
+  dedicatedMemTotalMb,
+  sharedMemUsedMb,
+  sharedMemTotalMb,
+  committedMemMb,
   nvidia,
   hasNvidiaData,
   color,
@@ -301,34 +410,99 @@ const GpuCard = memo(function GpuCard({
   const gpuTitle = name || (vendor === 'unknown' ? 'Unknown GPU' : 'GPU');
   const badge = useMemo(() => {
     const showNvmlForThisCard = hasNvidiaData && vendor === 'nvidia' && nvidia != null;
-    const powerText = formatWatts(nvidia?.power_w);
-    const vramText =
-      nvidia?.mem_used_mb != null && nvidia.mem_total_mb != null &&
-      Number.isFinite(nvidia.mem_used_mb) && Number.isFinite(nvidia.mem_total_mb) &&
-      nvidia.mem_used_mb >= 0 && nvidia.mem_total_mb >= 0
-        ? `${formatMegabytes(nvidia.mem_used_mb)} / ${formatMegabytes(nvidia.mem_total_mb)} MB`
-        : '—';
-    const fanText = formatFanPercent(nvidia?.fan_speed_pct);
-    const clockText = formatMegahertz(nvidia?.clock_mhz);
+    if (showNvmlForThisCard) {
+      const powerText = formatWatts(nvidia?.power_w);
+      const vramText =
+        nvidia?.mem_used_mb != null && nvidia.mem_total_mb != null &&
+        Number.isFinite(nvidia.mem_used_mb) && Number.isFinite(nvidia.mem_total_mb) &&
+        nvidia.mem_used_mb >= 0 && nvidia.mem_total_mb >= 0
+          ? `${formatMegabytes(nvidia.mem_used_mb)} / ${formatMegabytes(nvidia.mem_total_mb)} MB`
+          : '—';
+      const fanText = formatFanPercent(nvidia?.fan_speed_pct);
+      const clockText = formatMegahertz(nvidia?.clock_mhz);
+      return (
+        <>
+          <span style={gpuVendorBadgeStyle(vendor)}>
+            {gpuVendorLabel(vendor)}
+          </span>
+          <span style={{ ...badgeStyle, minWidth: 'calc(7ch + 16px)', textAlign: 'center' }}>
+            {formatCompactTempC(tempC)}
+          </span>
+          <span style={{ ...badgeStyle, minWidth: 'calc(7ch + 16px)', textAlign: 'center' }}>{powerText}</span>
+          <span style={{ ...badgeStyle, minWidth: 'calc(14ch + 16px)', textAlign: 'center' }}>{vramText}</span>
+          <span style={{ ...badgeStyle, minWidth: 'calc(4ch + 16px)', textAlign: 'center' }}>{fanText}</span>
+          <span style={{ ...badgeStyle, minWidth: 'calc(8ch + 16px)', textAlign: 'center' }}>{clockText}</span>
+        </>
+      );
+    }
+
+    const eng3d = formatWholePercent(engine3dPct);
+    const engVid = formatWholePercent(engineVideoPct);
+    const engCopy = formatWholePercent(engineCopyPct);
+    const showDedicated =
+      dedicatedMemTotalMb != null && dedicatedMemTotalMb >= 512 && dedicatedMemUsedMb != null;
+    const dedicatedText = showDedicated
+      ? formatGpuMemRatioGb(dedicatedMemUsedMb, dedicatedMemTotalMb)
+      : null;
+    const sharedText = formatGpuMemRatioGb(sharedMemUsedMb, sharedMemTotalMb);
+    const committedText = formatMemMbAsGb(committedMemMb);
+
     return (
       <>
         <span style={gpuVendorBadgeStyle(vendor)}>
           {gpuVendorLabel(vendor)}
         </span>
-        <span style={badgeStyle}>
-          {formatCompactTempC(tempC)}
-        </span>
-        {showNvmlForThisCard && (
-          <>
-            <span style={badgeStyle}>{powerText}</span>
-            <span style={badgeStyle}>{vramText}</span>
-            <span style={badgeStyle}>{fanText}</span>
-            <span style={badgeStyle}>{clockText}</span>
-          </>
+        {tempC != null && Number.isFinite(tempC) && (
+          <span title="GPU temperature" style={{ ...badgeStyle, minWidth: 'calc(7ch + 16px)', textAlign: 'center' }}>
+            {formatCompactTempC(tempC)}
+          </span>
+        )}
+        {eng3d !== null && (
+          <span title="3D engine utilization" style={badgeStyle}>
+            {`3D ${eng3d}`}
+          </span>
+        )}
+        {engVid !== null && (
+          <span title="Video decode / encode / processing engine" style={badgeStyle}>
+            {`Vid ${engVid}`}
+          </span>
+        )}
+        {engCopy !== null && (
+          <span title="Copy engine utilization" style={badgeStyle}>
+            {`Copy ${engCopy}`}
+          </span>
+        )}
+        {dedicatedText !== null && (
+          <span title="Dedicated GPU memory used / total" style={badgeStyle}>
+            {`VRAM ${dedicatedText}`}
+          </span>
+        )}
+        {sharedText !== null && (
+          <span title="Shared system GPU memory used / total" style={badgeStyle}>
+            {`Shared ${sharedText}`}
+          </span>
+        )}
+        {committedText !== null && (
+          <span title="Total GPU memory committed" style={badgeStyle}>
+            {`Commit ${committedText}`}
+          </span>
         )}
       </>
     );
-  }, [vendor, tempC, hasNvidiaData, nvidia]);
+  }, [
+    vendor,
+    tempC,
+    hasNvidiaData,
+    nvidia,
+    engine3dPct,
+    engineVideoPct,
+    engineCopyPct,
+    dedicatedMemUsedMb,
+    dedicatedMemTotalMb,
+    sharedMemUsedMb,
+    sharedMemTotalMb,
+    committedMemMb,
+  ]);
 
   return (
     <SortableCard
@@ -369,6 +543,11 @@ export function renderCardContent({ id, metrics, viewMode, hasNvidiaData, diskNa
         cpuName={metrics.cpu_name}
         latestCpu={metrics.latestCpu}
         cpuTempC={metrics.cpu_temp_c}
+        cpuFreqGhz={metrics.cpu_freq_ghz ?? null}
+        cpuKernelPct={metrics.cpu_kernel_pct ?? null}
+        cpuProcesses={metrics.cpu_processes ?? null}
+        cpuThreads={metrics.cpu_threads ?? null}
+        cpuCtxSwitchesPerSec={metrics.cpu_ctx_switches_per_sec ?? null}
         history={metrics.cpu}
         timestamps={metrics.timestamps}
       />
@@ -385,6 +564,12 @@ export function renderCardContent({ id, metrics, viewMode, hasNvidiaData, diskNa
         history={metrics.mem}
         memUsedGb={metrics.mem_used_gb}
         memTotalGb={metrics.mem_total_gb}
+        memAvailGb={metrics.mem_avail_gb ?? null}
+        memCommitUsedGb={metrics.mem_commit_used_gb ?? null}
+        memCommitLimitGb={metrics.mem_commit_limit_gb ?? null}
+        memCachedGb={metrics.mem_cached_gb ?? null}
+        memPoolPagedGb={metrics.mem_pool_paged_gb ?? null}
+        memPoolNonpagedGb={metrics.mem_pool_nonpaged_gb ?? null}
         timestamps={metrics.timestamps}
       />
     );
@@ -407,6 +592,10 @@ export function renderCardContent({ id, metrics, viewMode, hasNvidiaData, diskNa
         readMbS={disk.read_mb_s}
         writeMbS={disk.write_mb_s}
         avgResponseMs={disk.avg_response_ms}
+        iops={disk.iops ?? null}
+        tempC={disk.temp_c ?? null}
+        usedGb={disk.used_gb ?? null}
+        totalGb={disk.total_gb ?? null}
         color={diskSeries[diskIdx % diskSeries.length]}
         timestamps={metrics.timestamps}
       />
@@ -443,6 +632,14 @@ export function renderCardContent({ id, metrics, viewMode, hasNvidiaData, diskNa
         latest={gpu.latest}
         values={gpu.values}
         tempC={gpu.temp_c ?? null}
+        engine3dPct={gpu.engine_3d_pct ?? null}
+        engineVideoPct={gpu.engine_video_pct ?? null}
+        engineCopyPct={gpu.engine_copy_pct ?? null}
+        dedicatedMemUsedMb={gpu.dedicated_mem_used_mb ?? null}
+        dedicatedMemTotalMb={gpu.dedicated_mem_total_mb ?? null}
+        sharedMemUsedMb={gpu.shared_mem_used_mb ?? null}
+        sharedMemTotalMb={gpu.shared_mem_total_mb ?? null}
+        committedMemMb={gpu.committed_mem_mb ?? null}
         nvidia={gpu.nvidia ?? null}
         hasNvidiaData={hasNvidiaData}
         color={gpuSeries[gpuIdx % gpuSeries.length]}

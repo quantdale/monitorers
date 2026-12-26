@@ -65,19 +65,57 @@ pub fn has_active_nvidia_load(gpu_updates: &[GpuPollEntry]) -> bool {
     })
 }
 
+/// Per-engine utilization breakdown derived from `\GPU Engine(*)\Utilization Percentage`
+/// for a single GPU LUID (no extra PDH calls).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuEngineBreakdown {
+    pub util: Option<f64>,
+    pub engine_3d_pct: Option<f64>,
+    pub engine_video_pct: Option<f64>,
+    pub engine_copy_pct: Option<f64>,
+}
+
+/// Per-GPU adapter memory telemetry from PDH `\GPU Adapter Memory(*)` joined
+/// with DXGI adapter memory budgets (`DedicatedVideoMemory`, `SharedSystemMemory`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpuMemoryTelemetry {
+    pub dedicated_used_mb: Option<u64>,
+    pub dedicated_total_mb: Option<u64>,
+    pub shared_used_mb: Option<u64>,
+    pub shared_total_mb: Option<u64>,
+    pub committed_mb: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum EngineCategory {
+    ThreeD,
+    Video,
+    Copy,
+    Other,
+}
+
+fn classify_engine_type(engtype: &str) -> EngineCategory {
+    let lower = engtype.to_ascii_lowercase();
+    if lower == "3d" {
+        EngineCategory::ThreeD
+    } else if lower.contains("video") {
+        EngineCategory::Video
+    } else if lower == "copy" || lower.starts_with("copy ") || lower.starts_with("copy_") {
+        EngineCategory::Copy
+    } else {
+        EngineCategory::Other
+    }
+}
+
 /// Aggregate valid per-PID engine samples per `(luid_key, engine_key)` by
 /// summing per-PID values sharing the exact `(luid_key, phys, eng, engtype)`,
 /// clamping each engine sum to `0.0..=100.0`, and taking the maximum across
-/// engines per `luid_key`.
-///
-/// Tracks all parsed instances in `observed_luids` and emits `None` for a
-/// `luid_key` ONLY when zero valid samples existed for that `luid_key`
-/// (never discarding valid readings because one unrelated process exited).
-fn aggregate_gpu_engine_samples(
+/// engines per `luid_key` (both overall and per category: 3D, Video, Copy).
+fn aggregate_gpu_engine_breakdown(
     samples: impl IntoIterator<Item = (String, Option<f64>)>,
-) -> HashMap<String, Option<f64>> {
+) -> HashMap<String, GpuEngineBreakdown> {
     let mut observed_luids: HashSet<String> = HashSet::new();
-    let mut engine_sums: HashMap<(String, String), f64> = HashMap::new();
+    let mut engine_sums: HashMap<(String, String, EngineCategory), f64> = HashMap::new();
 
     for (name, util) in samples {
         let Some((luid_key, engine_key)) = parse_gpu_engine_instance(&name) else {
@@ -85,26 +123,85 @@ fn aggregate_gpu_engine_samples(
         };
         observed_luids.insert(luid_key.clone());
         if let Some(value) = util.filter(|v| v.is_finite()) {
-            *engine_sums.entry((luid_key, engine_key)).or_insert(0.0) +=
-                value.clamp(0.0_f64, 100.0);
+            let engtype = engine_key.rsplit_once(':').map_or("", |(_, t)| t);
+            let category = classify_engine_type(engtype);
+            *engine_sums
+                .entry((luid_key, engine_key, category))
+                .or_insert(0.0) += value.clamp(0.0_f64, 100.0);
         }
     }
 
-    let mut luid_max: HashMap<String, f64> = HashMap::new();
-    for ((luid_key, _engine_key), sum) in engine_sums {
+    let mut per_luid: HashMap<String, GpuEngineBreakdown> = HashMap::new();
+    for ((luid_key, _engine_key, category), sum) in engine_sums {
         let clamped = sum.clamp(0.0_f64, 100.0);
-        luid_max
-            .entry(luid_key)
-            .and_modify(|current| *current = current.max(clamped))
-            .or_insert(clamped);
+        let entry = per_luid.entry(luid_key).or_default();
+        entry.util = Some(entry.util.map_or(clamped, |cur| cur.max(clamped)));
+        match category {
+            EngineCategory::ThreeD => {
+                entry.engine_3d_pct =
+                    Some(entry.engine_3d_pct.map_or(clamped, |cur| cur.max(clamped)));
+            }
+            EngineCategory::Video => {
+                entry.engine_video_pct = Some(
+                    entry
+                        .engine_video_pct
+                        .map_or(clamped, |cur| cur.max(clamped)),
+                );
+            }
+            EngineCategory::Copy => {
+                entry.engine_copy_pct = Some(
+                    entry
+                        .engine_copy_pct
+                        .map_or(clamped, |cur| cur.max(clamped)),
+                );
+            }
+            EngineCategory::Other => {}
+        }
     }
 
     observed_luids
         .into_iter()
         .map(|luid_key| {
-            let value = luid_max.get(&luid_key).copied();
-            (luid_key, value)
+            let breakdown = per_luid.get(&luid_key).copied().unwrap_or_default();
+            (luid_key, breakdown)
         })
+        .collect()
+}
+
+/// Aggregate valid per-PID engine samples into per-LUID maximum utilization.
+#[cfg(test)]
+fn aggregate_gpu_engine_samples(
+    samples: impl IntoIterator<Item = (String, Option<f64>)>,
+) -> HashMap<String, Option<f64>> {
+    aggregate_gpu_engine_breakdown(samples)
+        .into_iter()
+        .map(|(k, b)| (k, b.util))
+        .collect()
+}
+
+/// Aggregate `\GPU Adapter Memory(*)` byte counters by LUID into MB.
+fn query_gpu_adapter_memory_mb(
+    counter: Option<windows::Win32::System::Performance::PDH_HCOUNTER>,
+) -> HashMap<String, u64> {
+    const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+    let Some(counter) = counter else {
+        return HashMap::new();
+    };
+    let Some(samples) = crate::pdh::read_pdh_counter_array(counter) else {
+        return HashMap::new();
+    };
+    let mut totals: HashMap<String, f64> = HashMap::new();
+    for (name, val) in samples {
+        let Some(luid) = extract_luid_from_name(&name) else {
+            continue;
+        };
+        if let Some(bytes) = val.filter(|v| v.is_finite() && *v >= 0.0) {
+            *totals.entry(luid).or_insert(0.0) += bytes;
+        }
+    }
+    totals
+        .into_iter()
+        .map(|(luid, bytes)| (luid, (bytes / BYTES_PER_MB).round() as u64))
         .collect()
 }
 
@@ -172,6 +269,8 @@ fn vendor_from_dxgi_id(vendor_id: u32, unstripped_caption: &str) -> crate::hardw
 pub struct GpuAdapterCatalog {
     pub captions: HashMap<String, String>,
     pub vendors: HashMap<String, crate::hardware::GpuVendor>,
+    /// DXGI `(dedicated_video_mb, shared_system_mb)` memory budgets per LUID.
+    pub mem_budgets_mb: HashMap<String, (u64, u64)>,
     pub software_keys: HashSet<String>,
     confirmed: bool,
 }
@@ -182,26 +281,41 @@ impl GpuAdapterCatalog {
     }
 }
 
-fn catalog_from_adapters(
-    adapters: impl IntoIterator<Item = (String, String, crate::hardware::GpuVendor, bool)>,
+fn catalog_from_adapters_with_budgets(
+    adapters: impl IntoIterator<Item = (String, String, crate::hardware::GpuVendor, bool, u64, u64)>,
 ) -> GpuAdapterCatalog {
     let mut catalog = GpuAdapterCatalog {
         confirmed: true,
         ..Default::default()
     };
-    for (key, caption, vendor, software) in adapters {
+    for (key, caption, vendor, software, dedicated_mb, shared_mb) in adapters {
         if software {
             catalog.software_keys.insert(key);
         } else {
             catalog.vendors.insert(key.clone(), vendor);
+            catalog
+                .mem_budgets_mb
+                .insert(key.clone(), (dedicated_mb, shared_mb));
             catalog.captions.insert(key, caption);
         }
     }
     catalog
 }
 
-/// Enumerate labels, PCI vendor IDs, and software classification from the same adapter LUID.
+#[cfg(test)]
+fn catalog_from_adapters(
+    adapters: impl IntoIterator<Item = (String, String, crate::hardware::GpuVendor, bool)>,
+) -> GpuAdapterCatalog {
+    catalog_from_adapters_with_budgets(
+        adapters
+            .into_iter()
+            .map(|(k, c, v, s)| (k, c, v, s, 0u64, 0u64)),
+    )
+}
+
+/// Enumerate labels, PCI vendor IDs, memory budgets, and software classification from the same adapter LUID.
 pub fn enumerate_gpu_adapters() -> windows::core::Result<GpuAdapterCatalog> {
+    const BYTES_PER_MB: usize = 1024 * 1024;
     // SAFETY: DXGI creates an owned factory for the requested interface; it
     // and every returned adapter remain on this thread and are RAII-released.
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -225,6 +339,8 @@ pub fn enumerate_gpu_adapters() -> windows::core::Result<GpuAdapterCatalog> {
         let caption = String::from_utf16_lossy(&descriptor.Description[..length]);
         let software = is_software_adapter(descriptor.Flags, descriptor.VendorId);
         let vendor = vendor_from_dxgi_id(descriptor.VendorId, &caption);
+        let dedicated_mb = (descriptor.DedicatedVideoMemory / BYTES_PER_MB) as u64;
+        let shared_mb = (descriptor.SharedSystemMemory / BYTES_PER_MB) as u64;
         adapters.push((
             gpu_luid_key(
                 descriptor.AdapterLuid.HighPart as u32,
@@ -233,14 +349,16 @@ pub fn enumerate_gpu_adapters() -> windows::core::Result<GpuAdapterCatalog> {
             caption,
             vendor,
             software,
+            dedicated_mb,
+            shared_mb,
         ));
     }
-    Ok(catalog_from_adapters(adapters))
+    Ok(catalog_from_adapters_with_budgets(adapters))
 }
 
 // ── GPU PDH UTILIZATION ──────────────────────────────────────────────────────
 
-/// Per-GPU poll entry with DXGI-resolved vendor and unstripped-caption kind.
+/// Per-GPU poll entry with DXGI-resolved vendor, engine breakdown, and adapter memory.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuPollEntry {
     pub key: String,
@@ -248,6 +366,10 @@ pub struct GpuPollEntry {
     pub vendor: crate::hardware::GpuVendor,
     pub kind: crate::hardware::GpuKind,
     pub util: Option<f64>,
+    pub engine_3d_pct: Option<f64>,
+    pub engine_video_pct: Option<f64>,
+    pub engine_copy_pct: Option<f64>,
+    pub memory: GpuMemoryTelemetry,
 }
 
 const ADAPTER_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -420,7 +542,11 @@ pub fn query_gpu_utilization_pdh(
     let counter_3d = pdh.gpu_3d_counter?;
 
     let samples = crate::pdh::read_pdh_counter_array(counter_3d)?;
-    let luid_totals = aggregate_gpu_engine_samples(samples);
+    let breakdowns = aggregate_gpu_engine_breakdown(samples);
+    let luid_totals: HashMap<String, Option<f64>> = breakdowns
+        .iter()
+        .map(|(k, b)| (k.clone(), b.util))
+        .collect();
 
     let now = std::time::Instant::now();
     if should_refresh_adapters(gpu_adapters, *adapters_last_refresh, now) {
@@ -454,15 +580,52 @@ pub fn query_gpu_utilization_pdh(
     Some(
         entries
             .into_iter()
-            .map(|entry| GpuPollEntry {
-                key: entry.key,
-                display_name: entry.display_name,
-                vendor: entry.vendor,
-                kind: entry.kind,
-                util: entry.util,
+            .map(|entry| {
+                let bd = breakdowns.get(&entry.key).copied().unwrap_or_default();
+                GpuPollEntry {
+                    engine_3d_pct: bd.engine_3d_pct.or(entry.util.map(|_| 0.0)),
+                    engine_video_pct: bd.engine_video_pct.or(entry.util.map(|_| 0.0)),
+                    engine_copy_pct: bd.engine_copy_pct.or(entry.util.map(|_| 0.0)),
+                    memory: GpuMemoryTelemetry::default(),
+                    key: entry.key,
+                    display_name: entry.display_name,
+                    vendor: entry.vendor,
+                    kind: entry.kind,
+                    util: entry.util,
+                }
             })
             .collect(),
     )
+}
+
+/// Populate per-GPU adapter memory telemetry from PDH `\GPU Adapter Memory(*)`
+/// joined with DXGI adapter memory budgets. Called only on 1 Hz full ticks so
+/// 250 ms scalar ticks never pay for memory-counter array reads.
+pub fn enrich_gpu_memory_pdh(
+    pdh: &crate::state::PdhHandles,
+    gpu_adapters: Option<&GpuAdapterCatalog>,
+    entries: &mut [GpuPollEntry],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let dedicated_used = query_gpu_adapter_memory_mb(pdh.gpu_dedicated_mem_counter);
+    let shared_used = query_gpu_adapter_memory_mb(pdh.gpu_shared_mem_counter);
+    let committed_used = query_gpu_adapter_memory_mb(pdh.gpu_committed_mem_counter);
+    let budgets = gpu_adapters.map(|c| &c.mem_budgets_mb);
+
+    for entry in entries {
+        let (ded_total, shr_total) = budgets
+            .and_then(|map| map.get(&entry.key).copied())
+            .unwrap_or((0, 0));
+        entry.memory = GpuMemoryTelemetry {
+            dedicated_used_mb: dedicated_used.get(&entry.key).copied(),
+            dedicated_total_mb: (ded_total > 0).then_some(ded_total),
+            shared_used_mb: shared_used.get(&entry.key).copied(),
+            shared_total_mb: (shr_total > 0).then_some(shr_total),
+            committed_mb: committed_used.get(&entry.key).copied(),
+        };
+    }
 }
 
 #[cfg(test)]
@@ -1113,6 +1276,10 @@ mod tests {
             vendor: GpuVendor::Intel,
             kind: GpuKind::Integrated,
             util: Some(85.0),
+            engine_3d_pct: None,
+            engine_video_pct: None,
+            engine_copy_pct: None,
+            memory: GpuMemoryTelemetry::default(),
         }];
         assert!(!has_active_nvidia_load(&intel_busy));
 
@@ -1122,6 +1289,10 @@ mod tests {
             vendor: GpuVendor::Nvidia,
             kind: GpuKind::Discrete,
             util: Some(0.05),
+            engine_3d_pct: None,
+            engine_video_pct: None,
+            engine_copy_pct: None,
+            memory: GpuMemoryTelemetry::default(),
         }];
         assert!(!has_active_nvidia_load(&nvidia_idle));
 
@@ -1131,6 +1302,10 @@ mod tests {
             vendor: GpuVendor::Nvidia,
             kind: GpuKind::Discrete,
             util: None,
+            engine_3d_pct: None,
+            engine_video_pct: None,
+            engine_copy_pct: None,
+            memory: GpuMemoryTelemetry::default(),
         }];
         assert!(!has_active_nvidia_load(&nvidia_none));
 
@@ -1140,8 +1315,45 @@ mod tests {
             vendor: GpuVendor::Nvidia,
             kind: GpuKind::Discrete,
             util: Some(0.06),
+            engine_3d_pct: None,
+            engine_video_pct: None,
+            engine_copy_pct: None,
+            memory: GpuMemoryTelemetry::default(),
         }];
         assert!(has_active_nvidia_load(&nvidia_active));
+    }
+
+    #[test]
+    fn test_aggregate_gpu_engine_breakdown_separates_3d_video_and_copy() {
+        let samples = vec![
+            (
+                "pid_10_luid_0x00000000_0x00018B70_phys_0_eng_0_engtype_3D".to_string(),
+                Some(24.5),
+            ),
+            (
+                "pid_20_luid_0x00000000_0x00018B70_phys_0_eng_0_engtype_3D".to_string(),
+                Some(7.5),
+            ),
+            (
+                "pid_30_luid_0x00000000_0x00018B70_phys_0_eng_2_engtype_VideoDecode".to_string(),
+                Some(12.0),
+            ),
+            (
+                "pid_31_luid_0x00000000_0x00018B70_phys_0_eng_3_engtype_VideoProcessing"
+                    .to_string(),
+                Some(4.0),
+            ),
+            (
+                "pid_40_luid_0x00000000_0x00018B70_phys_0_eng_5_engtype_Copy".to_string(),
+                Some(1.5),
+            ),
+        ];
+        let map = aggregate_gpu_engine_breakdown(samples);
+        let entry = map.get("0x00018B70").unwrap();
+        assert_eq!(entry.util, Some(32.0));
+        assert_eq!(entry.engine_3d_pct, Some(32.0));
+        assert_eq!(entry.engine_video_pct, Some(12.0));
+        assert_eq!(entry.engine_copy_pct, Some(1.5));
     }
 
     #[test]

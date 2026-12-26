@@ -338,8 +338,19 @@ pub struct NvidiaTelemetry {
 pub struct RawPoll {
     pub cpu_usage: f64,
     pub cpu_temp_c: Option<f64>,
+    pub cpu_freq_ghz: Option<f64>,
+    pub cpu_kernel_pct: Option<f64>,
+    pub cpu_processes: Option<u32>,
+    pub cpu_threads: Option<u32>,
+    pub cpu_ctx_switches_per_sec: Option<f64>,
     pub mem_used_gb: f64,
     pub mem_total_gb: f64,
+    pub mem_avail_gb: Option<f64>,
+    pub mem_commit_used_gb: Option<f64>,
+    pub mem_commit_limit_gb: Option<f64>,
+    pub mem_cached_gb: Option<f64>,
+    pub mem_pool_paged_gb: Option<f64>,
+    pub mem_pool_nonpaged_gb: Option<f64>,
     pub mem_pct: f64,
     pub gpu_updates: Vec<crate::collector::GpuPollEntry>,
     /// Collection can succeed while one domain's formatted read fails.
@@ -353,6 +364,10 @@ pub struct RawPoll {
     pub disk_read_mb_s: HashMap<String, f64>,
     pub disk_write_mb_s: HashMap<String, f64>,
     pub disk_avg_response_ms: HashMap<String, f64>,
+    pub disk_iops: HashMap<String, f64>,
+    pub disk_temp_c: HashMap<String, f64>,
+    pub disk_used_gb: HashMap<String, f64>,
+    pub disk_total_gb: HashMap<String, f64>,
     pub disk_display_order: Vec<String>,
     /// True when the tick's `PdhCollectQueryData` succeeded. Commit functions
     /// gate ghost-pruning on this: an empty disk display order on a PDH-failed
@@ -409,6 +424,8 @@ pub struct CollectorState {
     /// 5-second TTL cache for the CPU temperature WMI query — temps change
     /// slowly, and the raw query is ~2x the collector's per-tick budget.
     pub cpu_temp_cache: Option<(Instant, Option<f64>)>,
+    /// 5-second TTL cache for non-admin NVMe/SSD physical drive temperature IOCTLs.
+    pub disk_temp_cache: Option<(Instant, HashMap<u32, f64>)>,
     /// True when the discrete NVIDIA GPU is presumed parked in RTD3 `D3cold`
     /// or returned `NvmlError::GpuLost`. Initialized `true` so startup never
     /// wakes a sleeping dGPU.
@@ -422,6 +439,14 @@ pub struct CollectorState {
     #[cfg(feature = "nvml")]
     pub nvml: Option<nvml_wrapper::Nvml>,
     #[cfg(feature = "nvml")]
+    /// Non-blocking one-shot receiver for background `init_nvml()` so cold
+    /// `nvml.dll` / driver initialization never stalls the 250ms tick loop.
+    pub nvml_init_rx: Option<
+        std::sync::mpsc::Receiver<
+            Result<nvml_wrapper::Nvml, crate::collector::nvidia::NvmlHealthStatus>,
+        >,
+    >,
+    #[cfg(feature = "nvml")]
     /// Retry a failed NVML initialization at a bounded cadence so a driver or
     /// hot-plug recovery can become visible without reinitializing per tick.
     pub nvml_last_attempt: Option<Instant>,
@@ -430,14 +455,7 @@ pub struct CollectorState {
 impl CollectorState {
     pub fn new() -> Self {
         // PDH init
-        let pdh = crate::collector::new_pdh_gpu_query().unwrap_or_else(|| crate::pdh::PdhHandles {
-            query: None,
-            gpu_3d_counter: None,
-            disk_active_counter: None,
-            disk_read_counter: None,
-            disk_write_counter: None,
-            disk_response_counter: None,
-        });
+        let pdh = crate::collector::new_pdh_gpu_query().unwrap_or_default();
 
         // Targeted sysinfo init — avoid refresh_all() process-table enumeration.
         let mut system = System::new_with_specifics(
@@ -495,6 +513,7 @@ impl CollectorState {
             gpu_adapters: None,
             gpu_adapters_last_refresh: Instant::now(),
             cpu_temp_cache: None,
+            disk_temp_cache: None,
             // Defer init_nvml() out of startup so a parked RTD3 dGPU is never woken on launch.
             nvidia_standby: true,
             nvidia_idle_streak: 0,
@@ -507,6 +526,8 @@ impl CollectorState {
                 .unwrap_or_else(Instant::now),
             #[cfg(feature = "nvml")]
             nvml: None,
+            #[cfg(feature = "nvml")]
+            nvml_init_rx: None,
             #[cfg(feature = "nvml")]
             nvml_last_attempt: None,
         }
@@ -523,8 +544,43 @@ impl CollectorState {
     #[cfg(feature = "nvml")]
     pub fn retry_nvml_if_due(&mut self) {
         use crate::collector::nvidia::{init_nvml, NvmlHealthStatus};
+        use std::sync::mpsc::{self, TryRecvError};
         const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-        if self.nvidia_standby || self.nvml.is_some() {
+
+        // Harvest any completed background NVML initialization without blocking.
+        if let Some(ref rx) = self.nvml_init_rx {
+            match rx.try_recv() {
+                Ok(Ok(nvml)) => {
+                    self.nvml = Some(nvml);
+                    self.nvml_init_rx = None;
+                    self.nvidia_expected_unavailable = false;
+                    self.nvidia_runtime_error = false;
+                }
+                Ok(Err(NvmlHealthStatus::Standby)) => {
+                    self.nvml_init_rx = None;
+                    self.nvidia_standby = true;
+                    self.nvidia_runtime_error = false;
+                }
+                Ok(Err(NvmlHealthStatus::Unavailable)) => {
+                    self.nvml_init_rx = None;
+                    self.nvidia_expected_unavailable = true;
+                    self.nvidia_runtime_error = false;
+                }
+                Ok(Err(NvmlHealthStatus::UnexpectedError)) => {
+                    self.nvml_init_rx = None;
+                    self.nvidia_runtime_error = true;
+                }
+                Ok(Err(NvmlHealthStatus::Ok)) => {
+                    self.nvml_init_rx = None;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.nvml_init_rx = None;
+                }
+            }
+        }
+
+        if self.nvidia_standby || self.nvml.is_some() || self.nvml_init_rx.is_some() {
             return;
         }
         let due = self
@@ -534,24 +590,15 @@ impl CollectorState {
             return;
         }
         self.nvml_last_attempt = Some(Instant::now());
-        match init_nvml() {
-            Ok(nvml) => {
-                self.nvml = Some(nvml);
-                self.nvidia_expected_unavailable = false;
-                self.nvidia_runtime_error = false;
-            }
-            Err(NvmlHealthStatus::Standby) => {
-                self.nvidia_standby = true;
-                self.nvidia_runtime_error = false;
-            }
-            Err(NvmlHealthStatus::Unavailable) => {
-                self.nvidia_expected_unavailable = true;
-                self.nvidia_runtime_error = false;
-            }
-            Err(NvmlHealthStatus::UnexpectedError) => {
-                self.nvidia_runtime_error = true;
-            }
-            Err(NvmlHealthStatus::Ok) => {}
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("nvml-init".to_string())
+            .spawn(move || {
+                let _ = tx.send(init_nvml());
+            })
+            .is_ok()
+        {
+            self.nvml_init_rx = Some(rx);
         }
     }
 }
@@ -577,19 +624,38 @@ pub struct HistoryStore {
     pub cpu_history: VecDeque<f64>,
     pub cpu_name: String,
     pub cpu_temp_c: Option<f64>,
+    pub cpu_freq_ghz: Option<f64>,
+    pub cpu_kernel_pct: Option<f64>,
+    pub cpu_processes: Option<u32>,
+    pub cpu_threads: Option<u32>,
+    pub cpu_ctx_switches_per_sec: Option<f64>,
     pub cpu_latest: Option<f64>,
     pub mem_history: VecDeque<f64>,
     pub mem_used_gb: f64,
     pub mem_total_gb: f64,
+    pub mem_avail_gb: Option<f64>,
+    pub mem_commit_used_gb: Option<f64>,
+    pub mem_commit_limit_gb: Option<f64>,
+    pub mem_cached_gb: Option<f64>,
+    pub mem_pool_paged_gb: Option<f64>,
+    pub mem_pool_nonpaged_gb: Option<f64>,
     pub gpu_entries: Vec<(String, String, VecDeque<Option<f64>>)>,
     pub gpu_vendors: HashMap<String, crate::hardware::GpuVendor>,
     pub gpu_latest: HashMap<String, f64>,
+    pub gpu_engine_3d_pct: HashMap<String, f64>,
+    pub gpu_engine_video_pct: HashMap<String, f64>,
+    pub gpu_engine_copy_pct: HashMap<String, f64>,
+    pub gpu_memory: HashMap<String, crate::collector::GpuMemoryTelemetry>,
     pub nvidia_telemetry: HashMap<String, NvidiaTelemetry>,
     pub disk_active_histories: HashMap<String, VecDeque<Option<f64>>>,
     pub disk_display_order: Vec<String>,
     pub disk_read_mb_s: HashMap<String, f64>,
     pub disk_write_mb_s: HashMap<String, f64>,
     pub disk_avg_response_ms: HashMap<String, f64>,
+    pub disk_iops: HashMap<String, f64>,
+    pub disk_temp_c: HashMap<String, f64>,
+    pub disk_used_gb: HashMap<String, f64>,
+    pub disk_total_gb: HashMap<String, f64>,
     /// Consecutive full ticks a disk key has been absent from the live PDH
     /// instance list. Drives grace-based ghost pruning (see
     /// `collector::commit_disk_network`): a disk is dropped only after
@@ -624,19 +690,38 @@ impl HistoryStore {
             cpu_history: VecDeque::with_capacity(HISTORY_CAPACITY),
             cpu_name: name,
             cpu_temp_c: None,
+            cpu_freq_ghz: None,
+            cpu_kernel_pct: None,
+            cpu_processes: None,
+            cpu_threads: None,
+            cpu_ctx_switches_per_sec: None,
             cpu_latest: None,
             mem_history: VecDeque::with_capacity(HISTORY_CAPACITY),
             mem_used_gb: 0.0,
             mem_total_gb: 0.0,
+            mem_avail_gb: None,
+            mem_commit_used_gb: None,
+            mem_commit_limit_gb: None,
+            mem_cached_gb: None,
+            mem_pool_paged_gb: None,
+            mem_pool_nonpaged_gb: None,
             gpu_entries: Vec::new(),
             gpu_vendors: HashMap::new(),
             gpu_latest: HashMap::new(),
+            gpu_engine_3d_pct: HashMap::new(),
+            gpu_engine_video_pct: HashMap::new(),
+            gpu_engine_copy_pct: HashMap::new(),
+            gpu_memory: HashMap::new(),
             nvidia_telemetry: HashMap::new(),
             disk_active_histories: HashMap::new(),
             disk_display_order: Vec::new(),
             disk_read_mb_s: HashMap::new(),
             disk_write_mb_s: HashMap::new(),
             disk_avg_response_ms: HashMap::new(),
+            disk_iops: HashMap::new(),
+            disk_temp_c: HashMap::new(),
+            disk_used_gb: HashMap::new(),
+            disk_total_gb: HashMap::new(),
             disk_miss_count: HashMap::new(),
             gpu_miss_count: HashMap::new(),
             net_recv_history: VecDeque::with_capacity(HISTORY_CAPACITY),

@@ -253,7 +253,7 @@ function nvidiaStatsFor(gpu: SimGpuSpec, index: number): NvidiaTelemetry | null 
  * production `SCHEMA_VERSION` in `collector/snapshot.rs` is the third value and
  * must always match; the equality is pinned by `src/sim/mockBackend.test.ts`.
  */
-const MOCK_SCHEMA_VERSION = 9;
+const MOCK_SCHEMA_VERSION = 10;
 
 /**
  * Production ring capacity. `MAX_HISTORY` lives in `useMetrics.ts`, which this
@@ -389,12 +389,32 @@ export class MockBackend {
     cpu: number[];
     cpu_name: string;
     cpu_temp_c: number | null;
+    cpu_freq_ghz: number | null;
+    cpu_kernel_pct: number | null;
+    cpu_processes: number | null;
+    cpu_threads: number | null;
+    cpu_ctx_switches_per_sec: number | null;
     mem: number[];
+    mem_avail_gb: number | null;
+    mem_commit_used_gb: number | null;
+    mem_commit_limit_gb: number | null;
+    mem_cached_gb: number | null;
+    mem_pool_paged_gb: number | null;
+    mem_pool_nonpaged_gb: number | null;
     net_recv: number[];
     net_sent: number[];
     disks: Map<
       string,
-      { values: MetricValue[]; read_mb_s: MetricValue; write_mb_s: MetricValue; avg_response_ms: MetricValue }
+      {
+        values: MetricValue[];
+        read_mb_s: MetricValue;
+        write_mb_s: MetricValue;
+        avg_response_ms: MetricValue;
+        iops: MetricValue;
+        temp_c: MetricValue;
+        used_gb: MetricValue;
+        total_gb: MetricValue;
+      }
     >;
     gpus: Map<
       string,
@@ -403,6 +423,14 @@ export class MockBackend {
         name: string;
         vendor: string;
         temp_c: number | null;
+        engine_3d_pct: MetricValue;
+        engine_video_pct: MetricValue;
+        engine_copy_pct: MetricValue;
+        dedicated_mem_used_mb: number | null;
+        dedicated_mem_total_mb: number | null;
+        shared_mem_used_mb: number | null;
+        shared_mem_total_mb: number | null;
+        committed_mem_mb: number | null;
         nvidia: NvidiaTelemetry | null;
       }
     >;
@@ -417,7 +445,18 @@ export class MockBackend {
     cpu: [],
     cpu_name: 'CPU',
     cpu_temp_c: null,
+    cpu_freq_ghz: null,
+    cpu_kernel_pct: null,
+    cpu_processes: null,
+    cpu_threads: null,
+    cpu_ctx_switches_per_sec: null,
     mem: [],
+    mem_avail_gb: null,
+    mem_commit_used_gb: null,
+    mem_commit_limit_gb: null,
+    mem_cached_gb: null,
+    mem_pool_paged_gb: null,
+    mem_pool_nonpaged_gb: null,
     net_recv: [],
     net_sent: [],
     disks: new Map(),
@@ -901,6 +940,10 @@ export class MockBackend {
         read_mb_s: d.read_mb_s,
         write_mb_s: d.write_mb_s,
         avg_response_ms: d.avg_response_ms,
+        iops: d.iops ?? null,
+        temp_c: d.temp_c ?? null,
+        used_gb: d.used_gb ?? null,
+        total_gb: d.total_gb ?? null,
       })),
       net_recv: [snap.net_recv_kib_s],
       net_sent: [snap.net_sent_kib_s],
@@ -910,8 +953,27 @@ export class MockBackend {
         vendor: g.vendor,
         values: [g.util],
         temp_c: g.temp_c ?? null,
+        engine_3d_pct: g.engine_3d_pct ?? null,
+        engine_video_pct: g.engine_video_pct ?? null,
+        engine_copy_pct: g.engine_copy_pct ?? null,
+        dedicated_mem_used_mb: g.dedicated_mem_used_mb ?? null,
+        dedicated_mem_total_mb: g.dedicated_mem_total_mb ?? null,
+        shared_mem_used_mb: g.shared_mem_used_mb ?? null,
+        shared_mem_total_mb: g.shared_mem_total_mb ?? null,
+        committed_mem_mb: g.committed_mem_mb ?? null,
         nvidia: g.nvidia ?? null,
       })),
+      cpu_freq_ghz: snap.cpu_freq_ghz ?? null,
+      cpu_kernel_pct: snap.cpu_kernel_pct ?? null,
+      cpu_processes: snap.cpu_processes ?? null,
+      cpu_threads: snap.cpu_threads ?? null,
+      cpu_ctx_switches_per_sec: snap.cpu_ctx_switches_per_sec ?? null,
+      mem_avail_gb: snap.mem_avail_gb ?? null,
+      mem_commit_used_gb: snap.mem_commit_used_gb ?? null,
+      mem_commit_limit_gb: snap.mem_commit_limit_gb ?? null,
+      mem_cached_gb: snap.mem_cached_gb ?? null,
+      mem_pool_paged_gb: snap.mem_pool_paged_gb ?? null,
+      mem_pool_nonpaged_gb: snap.mem_pool_nonpaged_gb ?? null,
       degraded_sensors: [...snap.degraded_sensors],
       unavailable_sensors: [...snap.unavailable_sensors],
       self_cpu_pct: snap.self_cpu_pct,
@@ -949,27 +1011,44 @@ export class MockBackend {
 
     const disks = this.disks.map((d) => {
       const wave = diskWave(d.key);
+      const isSystem = d.key === 'C:';
       return {
         key: d.key,
         active: d.active !== undefined ? d.active : clampUtilization(sinAt(wave, t)),
         read_mb_s: d.read_mb_s !== undefined ? d.read_mb_s : wave.base + 4,
         write_mb_s: d.write_mb_s !== undefined ? d.write_mb_s : (wave.base + 4) / 2,
         avg_response_ms: d.avg_response_ms !== undefined ? d.avg_response_ms : (wave.base % 40) / 10 + 0.5,
+        iops: isSystem ? 245 : 42,
+        temp_c: isSystem ? 48 : 41,
+        used_gb: isSystem ? 612 : 1305,
+        total_gb: isSystem ? 930 : 1908,
       };
     });
 
     const gpus = this.gpus.map((g, index) => {
       const wave = gpuWave(g.name);
+      const util = g.util !== undefined ? g.util : clampUtilization(sinAt(wave, t));
+      const utilNum = typeof util === 'number' ? util : 0;
+      const isNvidia = g.vendor === 'nvidia';
       return {
         key: gpuKey(g, index),
         name: g.name,
         vendor: g.vendor ?? ('unknown' as GpuVendor),
-        util: g.util !== undefined ? g.util : clampUtilization(sinAt(wave, t)),
-        temp_c: g.temp_c !== undefined ? g.temp_c : (hashKey(g.name) % 25) + 40,
+        util,
+        temp_c: g.temp_c !== undefined ? g.temp_c : isNvidia ? (hashKey(g.name) % 25) + 40 : null,
+        engine_3d_pct: utilNum,
+        engine_video_pct: Math.round(utilNum * 0.25),
+        engine_copy_pct: Math.round(utilNum * 0.08),
+        dedicated_mem_used_mb: isNvidia ? 2048 : 0,
+        dedicated_mem_total_mb: isNvidia ? 6144 : 128,
+        shared_mem_used_mb: isNvidia ? 128 : 2672,
+        shared_mem_total_mb: 16216,
+        committed_mem_mb: isNvidia ? 2300 : 4135,
         nvidia: nvidiaStatsFor(g, index),
       };
     });
 
+    const memUsedGb = 6 + 2 * Math.sin(t * 0.1);
     return {
       schema_version: this.schemaVersion,
       on_tick: onTick,
@@ -977,9 +1056,20 @@ export class MockBackend {
       cpu,
       cpu_name: 'CPU',
       cpu_temp_c: this.cpuTempC,
+      cpu_freq_ghz: 2.8 + 0.8 * Math.abs(Math.sin(t * 0.2)),
+      cpu_kernel_pct: clampUtilization(cpu * 0.28),
+      cpu_processes: 312,
+      cpu_threads: 4820,
+      cpu_ctx_switches_per_sec: 24_500,
       mem,
-      mem_used_gb: 6 + 2 * Math.sin(t * 0.1),
+      mem_used_gb: memUsedGb,
       mem_total_gb: 16,
+      mem_avail_gb: Math.max(0, 16 - memUsedGb),
+      mem_commit_used_gb: memUsedGb + 5.4,
+      mem_commit_limit_gb: 24,
+      mem_cached_gb: 2.4,
+      mem_pool_paged_gb: 0.9,
+      mem_pool_nonpaged_gb: 0.6,
       disks,
       net_recv_kib_s: Math.max(0, sinAt({ base: 100, amp: 200, periodFactor: 0.4, phase: 2.5 }, t)),
       net_sent_kib_s: Math.max(0, sinAt({ base: 50, amp: 150, periodFactor: 0.4, phase: 3 }, t)),
@@ -1030,6 +1120,17 @@ export class MockBackend {
       h.net_sent.push(sample.net_sent[i]);
       h.cpu_name = sample.cpu_name;
       h.cpu_temp_c = sample.cpu_temp_c ?? null;
+      h.cpu_freq_ghz = sample.cpu_freq_ghz ?? null;
+      h.cpu_kernel_pct = sample.cpu_kernel_pct ?? null;
+      h.cpu_processes = sample.cpu_processes ?? null;
+      h.cpu_threads = sample.cpu_threads ?? null;
+      h.cpu_ctx_switches_per_sec = sample.cpu_ctx_switches_per_sec ?? null;
+      h.mem_avail_gb = sample.mem_avail_gb ?? null;
+      h.mem_commit_used_gb = sample.mem_commit_used_gb ?? null;
+      h.mem_commit_limit_gb = sample.mem_commit_limit_gb ?? null;
+      h.mem_cached_gb = sample.mem_cached_gb ?? null;
+      h.mem_pool_paged_gb = sample.mem_pool_paged_gb ?? null;
+      h.mem_pool_nonpaged_gb = sample.mem_pool_nonpaged_gb ?? null;
       h.degraded_sensors = [...sample.degraded_sensors];
       h.unavailable_sensors = [...sample.unavailable_sensors];
       h.self_cpu_pct = sample.self_cpu_pct;
@@ -1040,26 +1141,29 @@ export class MockBackend {
       for (const disk of sample.disks) {
         let entry = h.disks.get(disk.key);
         if (!entry) {
-          // A device discovered mid-stream is back-filled with nulls for the
-          // whole pre-discovery span, matching production
-          // `slice_aligned_history`.
           entry = {
             values: new Array<MetricValue>(before).fill(null),
             read_mb_s: disk.read_mb_s,
             write_mb_s: disk.write_mb_s,
             avg_response_ms: disk.avg_response_ms,
+            iops: disk.iops ?? null,
+            temp_c: disk.temp_c ?? null,
+            used_gb: disk.used_gb ?? null,
+            total_gb: disk.total_gb ?? null,
           };
           h.disks.set(disk.key, entry);
         } else {
           entry.read_mb_s = disk.read_mb_s;
           entry.write_mb_s = disk.write_mb_s;
           entry.avg_response_ms = disk.avg_response_ms;
+          entry.iops = disk.iops ?? null;
+          entry.temp_c = disk.temp_c ?? null;
+          entry.used_gb = disk.used_gb ?? null;
+          entry.total_gb = disk.total_gb ?? null;
         }
         const v = disk.values[i];
         entry.values.push(v === undefined ? null : v);
       }
-      // Devices absent from this sample stop being accumulated, exactly as
-      // `mergeDiskHistory`/`mergeGpuHistory` prune them.
       for (const key of [...h.disks.keys()]) {
         if (!sample.disks.some((d) => d.key === key)) h.disks.delete(key);
       }
@@ -1072,6 +1176,14 @@ export class MockBackend {
             name: gpu.name,
             vendor: gpu.vendor,
             temp_c: gpu.temp_c ?? null,
+            engine_3d_pct: gpu.engine_3d_pct ?? null,
+            engine_video_pct: gpu.engine_video_pct ?? null,
+            engine_copy_pct: gpu.engine_copy_pct ?? null,
+            dedicated_mem_used_mb: gpu.dedicated_mem_used_mb ?? null,
+            dedicated_mem_total_mb: gpu.dedicated_mem_total_mb ?? null,
+            shared_mem_used_mb: gpu.shared_mem_used_mb ?? null,
+            shared_mem_total_mb: gpu.shared_mem_total_mb ?? null,
+            committed_mem_mb: gpu.committed_mem_mb ?? null,
             nvidia: gpu.nvidia ?? null,
           };
           h.gpus.set(gpu.key, entry);
@@ -1079,6 +1191,14 @@ export class MockBackend {
           entry.name = gpu.name;
           entry.vendor = gpu.vendor;
           entry.temp_c = gpu.temp_c ?? null;
+          entry.engine_3d_pct = gpu.engine_3d_pct ?? null;
+          entry.engine_video_pct = gpu.engine_video_pct ?? null;
+          entry.engine_copy_pct = gpu.engine_copy_pct ?? null;
+          entry.dedicated_mem_used_mb = gpu.dedicated_mem_used_mb ?? null;
+          entry.dedicated_mem_total_mb = gpu.dedicated_mem_total_mb ?? null;
+          entry.shared_mem_used_mb = gpu.shared_mem_used_mb ?? null;
+          entry.shared_mem_total_mb = gpu.shared_mem_total_mb ?? null;
+          entry.committed_mem_mb = gpu.committed_mem_mb ?? null;
           entry.nvidia = gpu.nvidia ?? null;
         }
         const v = gpu.values[i];
@@ -1142,7 +1262,18 @@ export class MockBackend {
       cpu: pick(h.cpu),
       cpu_name: h.cpu_name,
       cpu_temp_c: h.cpu_temp_c,
+      cpu_freq_ghz: h.cpu_freq_ghz,
+      cpu_kernel_pct: h.cpu_kernel_pct,
+      cpu_processes: h.cpu_processes,
+      cpu_threads: h.cpu_threads,
+      cpu_ctx_switches_per_sec: h.cpu_ctx_switches_per_sec,
       mem: pick(h.mem),
+      mem_avail_gb: h.mem_avail_gb,
+      mem_commit_used_gb: h.mem_commit_used_gb,
+      mem_commit_limit_gb: h.mem_commit_limit_gb,
+      mem_cached_gb: h.mem_cached_gb,
+      mem_pool_paged_gb: h.mem_pool_paged_gb,
+      mem_pool_nonpaged_gb: h.mem_pool_nonpaged_gb,
       // Only devices in the CURRENT stable set are reported, mirroring the
       // backend's ghost-pruning: a device removed from the active set drops out
       // of the payload even while its earlier samples are still in the ring.
@@ -1158,6 +1289,10 @@ export class MockBackend {
           read_mb_s: entry ? entry.read_mb_s : spec.read_mb_s !== undefined ? spec.read_mb_s : null,
           write_mb_s: entry ? entry.write_mb_s : spec.write_mb_s !== undefined ? spec.write_mb_s : null,
           avg_response_ms: entry ? entry.avg_response_ms : spec.avg_response_ms !== undefined ? spec.avg_response_ms : null,
+          iops: entry ? entry.iops : null,
+          temp_c: entry ? entry.temp_c : null,
+          used_gb: entry ? entry.used_gb : null,
+          total_gb: entry ? entry.total_gb : null,
         };
       }),
       net_recv: pick(h.net_recv),
@@ -1171,6 +1306,14 @@ export class MockBackend {
           vendor: entry?.vendor ?? spec.vendor ?? 'unknown',
           values: entry ? align(entry.values) : new Array(timestamps.length).fill(null),
           temp_c: entry ? entry.temp_c : spec.temp_c !== undefined ? spec.temp_c : null,
+          engine_3d_pct: entry ? entry.engine_3d_pct : null,
+          engine_video_pct: entry ? entry.engine_video_pct : null,
+          engine_copy_pct: entry ? entry.engine_copy_pct : null,
+          dedicated_mem_used_mb: entry ? entry.dedicated_mem_used_mb : null,
+          dedicated_mem_total_mb: entry ? entry.dedicated_mem_total_mb : null,
+          shared_mem_used_mb: entry ? entry.shared_mem_used_mb : null,
+          shared_mem_total_mb: entry ? entry.shared_mem_total_mb : null,
+          committed_mem_mb: entry ? entry.committed_mem_mb : null,
           nvidia: entry ? entry.nvidia : nvidiaStatsFor(spec, index),
         };
       }),
@@ -1214,9 +1357,21 @@ export class MockBackend {
       cpu,
       cpu_name: 'CPU',
       cpu_temp_c: this.cpuTempC,
+      cpu_freq_ghz: 3.12,
+      cpu_kernel_pct: 9.4,
+      cpu_processes: 312,
+      cpu_threads: 4820,
+      cpu_ctx_switches_per_sec: 24_500,
       mem,
+      mem_avail_gb: 9.9,
+      mem_commit_used_gb: 11.5,
+      mem_commit_limit_gb: 24.0,
+      mem_cached_gb: 2.4,
+      mem_pool_paged_gb: 0.9,
+      mem_pool_nonpaged_gb: 0.6,
       disks: this.disks.map((d) => {
         const wave = diskWave(d.key);
+        const isSystem = d.key === 'C:';
         return {
           key: d.key,
           values: Array.from({ length: n }, (_, i) =>
@@ -1225,12 +1380,17 @@ export class MockBackend {
           read_mb_s: d.read_mb_s !== undefined ? d.read_mb_s : wave.base + 4,
           write_mb_s: d.write_mb_s !== undefined ? d.write_mb_s : (wave.base + 4) / 2,
           avg_response_ms: d.avg_response_ms !== undefined ? d.avg_response_ms : (wave.base % 40) / 10 + 0.5,
+          iops: isSystem ? 245 : 42,
+          temp_c: isSystem ? 48 : 41,
+          used_gb: isSystem ? 612 : 1305,
+          total_gb: isSystem ? 930 : 1908,
         };
       }),
       net_recv: netRecv,
       net_sent: netSent,
       gpus: this.gpus.map((g, index) => {
         const wave = gpuWave(g.name);
+        const isNvidia = g.vendor === 'nvidia';
         return {
           key: gpuKey(g, index),
           name: g.name,
@@ -1238,7 +1398,15 @@ export class MockBackend {
           values: Array.from({ length: n }, (_, i) =>
             g.util !== undefined ? g.util : clampUtilization(sinAt(wave, i * dt)),
           ),
-          temp_c: g.temp_c !== undefined ? g.temp_c : (hashKey(g.name) % 25) + 40,
+          temp_c: g.temp_c !== undefined ? g.temp_c : isNvidia ? (hashKey(g.name) % 25) + 40 : null,
+          engine_3d_pct: 32,
+          engine_video_pct: 8,
+          engine_copy_pct: 2,
+          dedicated_mem_used_mb: isNvidia ? 2048 : 0,
+          dedicated_mem_total_mb: isNvidia ? 6144 : 128,
+          shared_mem_used_mb: isNvidia ? 128 : 2672,
+          shared_mem_total_mb: 16216,
+          committed_mem_mb: isNvidia ? 2300 : 4135,
           nvidia: nvidiaStatsFor(g, index),
         };
       }),

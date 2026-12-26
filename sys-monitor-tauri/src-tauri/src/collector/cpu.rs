@@ -1,4 +1,107 @@
 use std::collections::HashMap;
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+// ── OS PERFORMANCE INFO (PROCESSES, THREADS, COMMIT, KERNEL POOLS) ───────────
+
+const BYTES_TO_GB: f64 = 1.0 / (1024.0 * 1024.0 * 1024.0);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OsPerfCounters {
+    pub processes: Option<u32>,
+    pub threads: Option<u32>,
+    pub commit_used_gb: Option<f64>,
+    pub commit_limit_gb: Option<f64>,
+    pub system_cache_gb: Option<f64>,
+    pub pool_paged_gb: Option<f64>,
+    pub pool_nonpaged_gb: Option<f64>,
+}
+
+/// Convert page counts from `PERFORMANCE_INFORMATION` into gigabytes.
+pub(crate) fn pages_to_gb(pages: usize, page_size: usize) -> Option<f64> {
+    if page_size == 0 {
+        return None;
+    }
+    let gb = (pages as f64) * (page_size as f64) * BYTES_TO_GB;
+    (gb.is_finite() && gb >= 0.0).then_some(gb)
+}
+
+/// Query process/thread counts, commit charge, system cache, and kernel pools
+/// via a single non-admin Win32 `GetPerformanceInfo` call.
+pub fn query_os_perf_counters() -> OsPerfCounters {
+    let mut info = PERFORMANCE_INFORMATION {
+        cb: std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is stack-allocated with `cb` set to its exact byte size.
+    // Fields are only read when `GetPerformanceInfo` returns `Ok(())`.
+    let ok = unsafe {
+        GetPerformanceInfo(
+            &mut info,
+            std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return OsPerfCounters::default();
+    }
+    let ps = info.PageSize;
+    OsPerfCounters {
+        processes: (info.ProcessCount > 0).then_some(info.ProcessCount),
+        threads: (info.ThreadCount > 0).then_some(info.ThreadCount),
+        commit_used_gb: pages_to_gb(info.CommitTotal, ps),
+        commit_limit_gb: pages_to_gb(info.CommitLimit, ps),
+        system_cache_gb: pages_to_gb(info.SystemCache, ps),
+        pool_paged_gb: pages_to_gb(info.KernelPaged, ps),
+        pool_nonpaged_gb: pages_to_gb(info.KernelNonpaged, ps),
+    }
+}
+
+/// Compute effective CPU boost frequency in GHz from PDH base frequency (MHz)
+/// and `% Processor Performance` (Task Manager's live clock formula), falling
+/// back to `sysinfo`'s average per-core MHz when PDH counters are unavailable.
+pub fn compute_cpu_freq_ghz(
+    base_mhz: Option<f64>,
+    perf_pct: Option<f64>,
+    sysinfo_avg_mhz: Option<f64>,
+) -> Option<f64> {
+    if let (Some(base), Some(perf)) = (base_mhz, perf_pct) {
+        if base.is_finite() && base > 0.0 && perf.is_finite() && perf > 0.0 {
+            let ghz = (base * (perf / 100.0)) / 1000.0;
+            if ghz > 0.1 && ghz <= 12.0 {
+                return Some(ghz);
+            }
+        }
+    }
+    if let Some(mhz) = sysinfo_avg_mhz {
+        if mhz.is_finite() && mhz > 100.0 {
+            let ghz = mhz / 1000.0;
+            if ghz <= 12.0 {
+                return Some(ghz);
+            }
+        }
+    }
+    None
+}
+
+/// Sum PDH standby cache + modified page list bytes into GB, falling back to
+/// `GetPerformanceInfo().SystemCache` when the PDH counters are unavailable.
+pub fn compute_mem_cached_gb(
+    pdh_components_bytes: [Option<f64>; 4],
+    fallback_system_cache_gb: Option<f64>,
+) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut any = false;
+    for comp in pdh_components_bytes.into_iter().flatten() {
+        if comp.is_finite() && comp >= 0.0 {
+            sum += comp;
+            any = true;
+        }
+    }
+    if any {
+        return Some(sum * BYTES_TO_GB);
+    }
+    fallback_system_cache_gb
+}
 
 // ── CPU TEMPERATURE (WMI ROOT\CIMV2) ───────────────────────────────────────────
 
@@ -217,5 +320,40 @@ mod tests {
             wmi::Variant::UI4(273),
         )])];
         assert_eq!(extract_thermal_zone_max_c(&bogus_rows), None);
+    }
+
+    #[test]
+    fn test_compute_cpu_freq_ghz_uses_pdh_boost_and_falls_back_to_sysinfo() {
+        // 2220 MHz * 137.01% = 3.041622 GHz
+        let ghz = compute_cpu_freq_ghz(Some(2220.0), Some(137.01), Some(2000.0)).unwrap();
+        assert!((ghz - 3.041622).abs() < 1e-5);
+
+        // Falls back to sysinfo avg MHz when PDH is missing
+        let fb = compute_cpu_freq_ghz(None, None, Some(2600.0)).unwrap();
+        assert!((fb - 2.6).abs() < 1e-9);
+
+        // Rejects non-finite / implausible values
+        assert_eq!(compute_cpu_freq_ghz(Some(0.0), Some(100.0), None), None);
+        assert_eq!(
+            compute_cpu_freq_ghz(Some(f64::NAN), Some(100.0), None),
+            None
+        );
+    }
+
+    #[test]
+    fn test_compute_mem_cached_gb_sums_pdh_and_falls_back() {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        let cached = compute_mem_cached_gb(
+            [Some(gib), Some(0.5 * gib), None, Some(0.25 * gib)],
+            Some(9.0),
+        )
+        .unwrap();
+        assert!((cached - 1.75).abs() < 1e-9);
+
+        assert_eq!(
+            compute_mem_cached_gb([None, None, None, None], Some(4.5)),
+            Some(4.5)
+        );
+        assert_eq!(pages_to_gb(1024, 0), None);
     }
 }

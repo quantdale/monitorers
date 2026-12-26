@@ -21,8 +21,6 @@ interface Props {
   viewMode: ViewMode;
   secondaryHistory?: MetricValue[];
   secondaryColor?: string;
-  listViewValue?: string | React.ReactNode;
-  listViewMinMax?: string | React.ReactNode;
   rangeCaption?: string;
   /** Position in the visible dashboard, for the staggered entrance. */
   index?: number;

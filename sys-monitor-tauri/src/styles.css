@@ -68,6 +68,103 @@ input[type='checkbox'] { accent-color: #C8F751; cursor: pointer; }
 }
 .metric-card:hover::before { opacity: 1; }
 
+/* Responsive instrument-row layout for List view (container-width driven so
+ * narrow windows, open hardware sidebar, and wide monitors each keep clean
+ * column alignment without clipping or dead horizontal voids). */
+.metric-list-card {
+  container-type: inline-size;
+  container-name: metric-list;
+}
+.metric-list-grid {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) minmax(116px, 38%);
+  grid-template-areas:
+    "drag identity chart"
+    "drag metric   chart"
+    "drag badges   chart";
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 4px;
+  padding: 8px 10px 8px 6px;
+  min-height: 70px;
+}
+.metric-list-drag { grid-area: drag; align-self: center; }
+.metric-list-identity { grid-area: identity; min-width: 0; }
+.metric-list-metric { grid-area: metric; min-width: 0; }
+.metric-list-badges { grid-area: badges; min-width: 0; }
+.metric-list-chart { grid-area: chart; align-self: stretch; min-height: 56px; }
+
+@container metric-list (min-width: 580px) {
+  .metric-list-grid {
+    grid-template-columns: 30px minmax(0, 1.2fr) minmax(185px, 1fr) minmax(190px, 1.3fr);
+    grid-template-areas:
+      "drag identity metric chart"
+      "drag badges   badges chart";
+    column-gap: 12px;
+    row-gap: 6px;
+    padding: 10px 12px 10px 8px;
+    min-height: 78px;
+  }
+  .metric-list-chart { min-height: 62px; }
+}
+
+@container metric-list (min-width: 980px) {
+  .metric-list-grid {
+    grid-template-columns: 32px minmax(180px, 1.15fr) 265px minmax(210px, 1.35fr) minmax(240px, 1.85fr);
+    grid-template-areas: "drag identity metric badges chart";
+    column-gap: 14px;
+    row-gap: 0;
+    padding: 10px 12px 10px 8px;
+    min-height: 78px;
+  }
+  .metric-list-chart { align-self: center; height: 58px; min-height: 58px; }
+}
+
+/* Responsive compact header bar for Default view cards so full-width cards
+ * use horizontal space productively (~200px tall instead of tall vertical
+ * stacks) while staying clean and unclipped down to the 400px minimum window. */
+.metric-default-card {
+  container-type: inline-size;
+  container-name: metric-default;
+}
+.metric-default-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 30px;
+  grid-template-areas:
+    "identity drag"
+    "metric   metric"
+    "badges   badges";
+  align-items: center;
+  column-gap: 10px;
+  row-gap: 6px;
+  margin-bottom: 10px;
+}
+.metric-default-identity { grid-area: identity; min-width: 0; }
+.metric-default-metric { grid-area: metric; min-width: 0; }
+.metric-default-badges { grid-area: badges; min-width: 0; }
+.metric-default-drag { grid-area: drag; justify-self: end; align-self: center; }
+
+@container metric-default (min-width: 560px) {
+  .metric-default-header {
+    grid-template-columns: minmax(0, 1.2fr) minmax(210px, 1fr) 30px;
+    grid-template-areas:
+      "identity metric drag"
+      "badges   badges badges";
+    column-gap: 14px;
+    row-gap: 8px;
+  }
+}
+
+@container metric-default (min-width: 920px) {
+  .metric-default-header {
+    grid-template-columns: minmax(180px, 1.15fr) 265px minmax(200px, 1.55fr) 30px;
+    grid-template-areas: "identity metric badges drag";
+    column-gap: 16px;
+    row-gap: 0;
+    min-height: 48px;
+  }
+}
+
 @keyframes card-enter { from { opacity: 0; } to { opacity: 1; } }
 @keyframes skeleton-sweep { from { background-position: -180% 0; } to { background-position: 180% 0; } }
 .skeleton {

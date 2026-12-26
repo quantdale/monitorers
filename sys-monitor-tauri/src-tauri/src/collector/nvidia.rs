@@ -564,6 +564,10 @@ mod tests {
             vendor,
             kind: crate::hardware::GpuKind::Discrete,
             util: Some(util),
+            engine_3d_pct: None,
+            engine_video_pct: None,
+            engine_copy_pct: None,
+            memory: crate::collector::GpuMemoryTelemetry::default(),
         }
     }
 

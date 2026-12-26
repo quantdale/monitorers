@@ -86,6 +86,65 @@ export function formatGigabytes(value: number | null | undefined): string {
   return value != null && Number.isFinite(value) && value >= 0 ? value.toFixed(1) : '—';
 }
 
+export function formatGigahertz(ghz: number | null | undefined): string {
+  if (ghz == null || !Number.isFinite(ghz) || ghz <= 0) return '— GHz';
+  return `${ghz.toFixed(2)} GHz`;
+}
+
+export function formatCompactCount(n: number | null | undefined): string {
+  if (n == null || !Number.isFinite(n) || n < 0) return '—';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 10_000) return `${Math.round(n / 1_000)}k`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return `${Math.round(n)}`;
+}
+
+export function formatIops(iops: number | null | undefined): string {
+  if (iops == null || !Number.isFinite(iops) || iops < 0) return '— IOPS';
+  return `${formatCompactCount(iops)} IOPS`;
+}
+
+export function formatStorageCapacity(
+  usedGb: number | null | undefined,
+  totalGb: number | null | undefined,
+): string | null {
+  if (
+    usedGb == null || totalGb == null ||
+    !Number.isFinite(usedGb) || !Number.isFinite(totalGb) ||
+    usedGb < 0 || totalGb <= 0
+  ) {
+    return null;
+  }
+  if (totalGb >= 1000) {
+    return `${(usedGb / 1024).toFixed(1)}/${(totalGb / 1024).toFixed(1)} TB`;
+  }
+  return `${Math.round(usedGb)}/${Math.round(totalGb)} GB`;
+}
+
+export function formatGpuMemRatioGb(
+  usedMb: number | null | undefined,
+  totalMb: number | null | undefined,
+): string | null {
+  if (
+    usedMb == null || totalMb == null ||
+    !Number.isFinite(usedMb) || !Number.isFinite(totalMb) ||
+    usedMb < 0 || totalMb <= 0
+  ) {
+    return null;
+  }
+  return `${(usedMb / 1024).toFixed(1)}/${(totalMb / 1024).toFixed(1)} GB`;
+}
+
+export function formatMemMbAsGb(mb: number | null | undefined): string | null {
+  if (mb == null || !Number.isFinite(mb) || mb < 0) return null;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+export function formatWholePercent(pct: number | null | undefined): string | null {
+  if (pct == null || !Number.isFinite(pct)) return null;
+  return `${Math.round(clampPercent(pct))}%`;
+}
+
 /** Human-readable label for card ids that do not resolve to a known metric. */
 export function fallbackCardLabel(id: string): string {
   return id
@@ -107,7 +166,8 @@ export function gpuVendorLabel(vendor: string): string {
 export const badgeStyle: CSSProperties = {
   background: 'rgba(255, 255, 255, 0.05)',
   border: '1px solid rgba(255, 255, 255, 0.09)',
-  padding: '3px 9px',
+  padding: '2px 7px',
+  lineHeight: '16px',
   borderRadius: radius.pill,
   fontSize: type.micro,
   fontFamily: fontMono,

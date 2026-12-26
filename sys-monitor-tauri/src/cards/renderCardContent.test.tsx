@@ -59,23 +59,55 @@ describe('renderCardContent', () => {
     return container;
   }
 
-  it('cpu card — title, subtitle, live %, temperature badge', async () => {
+  it('cpu card — title, subtitle, live %, temperature and extended telemetry badges', async () => {
     const c = await mount(
-      renderCardContent({ id: 'cpu', metrics: sliced(), viewMode: 'default', hasNvidiaData: false })
+      renderCardContent({
+        id: 'cpu',
+        metrics: sliced({
+          cpu_freq_ghz: 3.45,
+          cpu_kernel_pct: 12.5,
+          cpu_processes: 736,
+          cpu_threads: 11_484,
+          cpu_ctx_switches_per_sec: 29_100,
+        }),
+        viewMode: 'default',
+        hasNvidiaData: false,
+      })
     );
     expect(c.textContent).toContain('Intel Core i7');
     expect(c.textContent).toContain('Logical % across cores');
     expect(c.textContent).toContain('12.3%');
     expect(c.textContent).toContain('52 °C');
+    expect(c.textContent).toContain('3.45 GHz');
+    expect(c.textContent).toContain('Kernel 12.5%');
+    expect(c.textContent).toContain('736 procs');
+    expect(c.textContent).toContain('11k thr');
+    expect(c.textContent).toContain('29k ctx/s');
   });
 
-  it('memory card — title, %, used/total GB badge', async () => {
+  it('memory card — title, %, used/total GB, commit, avail, cache, pool badges', async () => {
     const c = await mount(
-      renderCardContent({ id: 'memory', metrics: sliced(), viewMode: 'default', hasNvidiaData: false })
+      renderCardContent({
+        id: 'memory',
+        metrics: sliced({
+          mem_avail_gb: 7.6,
+          mem_commit_used_gb: 14.2,
+          mem_commit_limit_gb: 24.0,
+          mem_cached_gb: 2.3,
+          mem_pool_paged_gb: 1.1,
+          mem_pool_nonpaged_gb: 0.7,
+        }),
+        viewMode: 'default',
+        hasNvidiaData: false,
+      })
     );
     expect(c.textContent).toContain('Memory');
     expect(c.textContent).toContain('81.0%');
     expect(c.textContent).toContain('8.4 / 16.0 GB');
+    expect(c.textContent).toContain('Commit 14.2/24.0G');
+    expect(c.textContent).toContain('Avail 7.6G');
+    expect(c.textContent).toContain('Cache 2.3G');
+    expect(c.textContent).toContain('Pool 1.8G');
   });
 
   it('memory card — non-finite capacity values render as unavailable', async () => {
@@ -92,9 +124,19 @@ describe('renderCardContent', () => {
     expect(c.textContent).not.toContain('Infinity');
   });
 
-  it('disk card — key, active time, throughput, and response', async () => {
+  it('disk card — key, active time, throughput, temp, IOPS, capacity, and response', async () => {
     const m = sliced({
-      disks: [{ key: 'C:', values: [10, 42], read_mb_s: 10, write_mb_s: 5, avg_response_ms: 3.2 }],
+      disks: [{
+        key: 'C:',
+        values: [10, 42],
+        read_mb_s: 10,
+        write_mb_s: 5,
+        avg_response_ms: 3.2,
+        iops: 270,
+        temp_c: 51,
+        used_gb: 895,
+        total_gb: 930,
+      }],
     });
     const c = await mount(
       renderCardContent({ id: 'disk_C:', metrics: m, viewMode: 'default', hasNvidiaData: false })
@@ -103,7 +145,10 @@ describe('renderCardContent', () => {
     expect(c.textContent).toContain('Min: 10.0%');
     expect(c.textContent).toContain('Active Time 42.0%');
     expect(c.textContent).toContain('R: 10.0 MB/s · W: 5.0 MB/s');
+    expect(c.textContent).toContain('51 °C');
     expect(c.textContent).toContain('Avg: 3.2 ms');
+    expect(c.textContent).toContain('270 IOPS');
+    expect(c.textContent).toContain('895/930 GB');
   });
 
   it('disk card preserves unavailable activity and throughput as dashes', async () => {
@@ -169,15 +214,34 @@ describe('renderCardContent', () => {
     expect(c.textContent).toContain('1600 MHz');
   });
 
-  it('gpu card without nvidia data — no NVML badges', async () => {
+  it('gpu card without nvidia data — shows engine breakdown and shared/committed memory, no NVML badges', async () => {
     const m = sliced({
-      gpus: [{ key: 'gpu-intel', name: 'Intel(R) Iris Xe Graphics', vendor: 'intel', values: [5], temp_c: null, nvidia: null, latest: 5 }],
+      gpus: [{
+        key: 'gpu-intel',
+        name: 'Intel(R) Iris Xe Graphics',
+        vendor: 'intel',
+        values: [5],
+        temp_c: null,
+        engine_3d_pct: 31,
+        engine_video_pct: 4,
+        engine_copy_pct: 1,
+        shared_mem_used_mb: 2662,
+        shared_mem_total_mb: 16179,
+        committed_mem_mb: 4096,
+        nvidia: null,
+        latest: 5,
+      }],
     });
     const c = await mount(
       renderCardContent({ id: 'gpu_gpu-intel', metrics: m, viewMode: 'default', hasNvidiaData: false })
     );
     expect(c.textContent).toContain('Iris Xe Graphics');
     expect(c.textContent).toContain('Intel');
+    expect(c.textContent).toContain('3D 31%');
+    expect(c.textContent).toContain('Vid 4%');
+    expect(c.textContent).toContain('Copy 1%');
+    expect(c.textContent).toContain('Shared 2.6/15.8 GB');
+    expect(c.textContent).toContain('Commit 4.0 GB');
     expect(c.textContent).not.toContain('MHz');
     expect(c.textContent).not.toContain('MB');
   });
